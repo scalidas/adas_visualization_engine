@@ -1,97 +1,52 @@
 {
-  "timestamp_us": 123456789,
-  "frame_seq": 42,
+  "timestamp_us": 1729725890123456,
+  "frame_seq": 142,
   "ego_state": {
     "x": 0.0,
     "y": 0.0,
     "yaw": 0.0,
-    "velocity": 0.0,
-    "steering_angle": 0.0
+    "velocity": 0.45,
+    "steering_angle": 0.02
   },
   "current_lane": {
     "lane_id": 1,
-    "lane_width": 0.50,
+    "lane_width": 0.27,
     "can_change_left": true,
     "can_change_right": true,
-    "left_boundary": {
-      "c0": -0.25,
-      "c1": 0.0,
-      "c2": 0.0
-    },
-    "right_boundary": {
-      "c0": 0.25,
-      "c1": 0.0,
-      "c2": 0.0
-    },
-    "centerline": {
-      "c0": 0.0,
-      "c1": 0.0,
-      "c2": 0.0
-    }
+    "centerline":     { "c0": 344.0, "c1": 0.0, "c2": 0.0 },
+    "left_boundary":  { "c0": 183.3, "c1": 0.0, "c2": 0.0 },
+    "right_boundary": { "c0": 504.7, "c1": 0.0, "c2": 0.0 }
   },
   "left_neighbor_lane": null,
   "right_neighbor_lane": null,
   "obstacles": [
     {
       "id": 1,
-      "label": "bottle",
+      "label": "vehicle",
       "confidence": 0.88,
-      "bounding_box": {
-        "x": 120.0,
-        "y": 140.0,
-        "width": 80.0,
-        "height": 160.0
-      },
-      "position": {
-        "x": 1.50,
-        "y": -0.15,
-        "z": 0.0
-      },
-      "velocity": {
-        "x": 0.0,
-        "y": 0.0,
-        "z": 0.0
-      },
-      "length": 0.10,
-      "width": 0.10,
-      "height": 0.25
+      "bounding_box": { "x": 310.0, "y": 215.0, "width": 80.0, "height": 70.0 },
+      "position": { "x": 1.45, "y": 0.02, "z": 0.05 },
+      "velocity": { "x": 0.0, "y": 0.0, "z": 0.0 },
+      "length": 0.30,
+      "width": 0.17,
+      "height": 0.13
     }
   ],
-  "traffic_signs": [],
   "trajectory": {
-    "timestamp_us": 123456795,
+    "timestamp_us": 1729725890120000,
     "is_emergency_stop": false,
     "points": [
-      {
-        "x": 0.00,
-        "y": 0.00,
-        "yaw": 0.00,
-        "target_velocity": 1.00
-      },
-      {
-        "x": 0.50,
-        "y": 0.01,
-        "yaw": 0.02,
-        "target_velocity": 1.00
-      },
-      {
-        "x": 1.00,
-        "y": 0.03,
-        "yaw": 0.04,
-        "target_velocity": 1.00
-      },
-      {
-        "x": 1.50,
-        "y": 0.06,
-        "yaw": 0.05,
-        "target_velocity": 1.00
-      },
-      {
-        "x": 2.00,
-        "y": 0.10,
-        "yaw": 0.07,
-        "target_velocity": 1.00
-      }
+      { "x": 0.00, "y": 0.00, "yaw": 0.02, "target_velocity": 18.0 },
+      { "x": 0.30, "y": 0.01, "yaw": 0.03, "target_velocity": 18.0 },
+      { "x": 0.65, "y": 0.02, "yaw": 0.02, "target_velocity": 18.0 },
+      { "x": 1.00, "y": 0.02, "yaw": 0.00, "target_velocity": 18.0 }
     ]
+  },
+  "control_command": {
+    "timestamp_us": 1729725890123456,
+    "target_steering_angle": 0.0523598,
+    "target_velocity": 18.0,
+    "target_acceleration": 0.0,
+    "emergency_brake": false
   }
 }

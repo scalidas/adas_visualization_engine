@@ -49,6 +49,8 @@ const COLORS = {
   trajectory:          0x00F5D4,  // neon cyan / emerald planned path
   trajectoryEmergency: 0xEF4444,  // emergency stop red
   trajectoryBead:      0x22D3EE,  // waypoint bead cyan
+  controlCommand:      0xEF4444,  // subtle red control command vector
+  controlCommandEmergency: 0xDC2626, // emergency brake crimson
 };
 
 // ─────────────────────────────────────────────
@@ -63,12 +65,34 @@ let frontRightWheel = null;    // steerable wheel
 let currentCam = 'follow';
 let animFrameId = null;
 
-const LANE_SAMPLE_RANGE = [0.2, 5.0]; // sample polynomial from 0.2m to 5.0m ahead
-const LANE_SAMPLE_STEP = 0.1;         // discrete step 0.1m
+const LANE_SAMPLE_RANGE = [0.2, 5.0]; // metric fallback polynomial range (m)
+const LANE_SAMPLE_STEP = 0.1;         // metric discrete step 0.1m
+
+// Backend BEV Pixel -> Metric Vehicle Frame constants
+const METERS_PER_BEV_PIXEL = 0.00084;
+const BEV_FRAME_BOTTOM_Y = 480.0;
+const BEV_CENTER_X = 320.0;
+const DEFAULT_LOOKAHEAD_DISTANCE = 0.3;
+const BEV_Y_STEP_PX = 8;
 
 // Current world model reference for snapshots/inspection
 let latestWorldModel = null;
 let lastRenderTime = 0;
+let isManualInspection = false;
+let bevLookaheadDistance = DEFAULT_LOOKAHEAD_DISTANCE;
+
+function getLookaheadDistance() {
+  const input = document.getElementById('lookahead-input');
+  if (input) {
+    const raw = input.value.trim();
+    if (raw === '') return 0.0;
+    const val = Number(raw);
+    return Number.isFinite(val) && val >= 0 ? val : 0.0;
+  }
+  return Number.isFinite(bevLookaheadDistance) && bevLookaheadDistance >= 0
+    ? bevLookaheadDistance
+    : 0.0;
+}
 
 // ─────────────────────────────────────────────
 // ADASStreamClient — WebSocket Client
@@ -527,19 +551,86 @@ function buildEgoVehicle() {
 }
 
 // ─────────────────────────────────────────────
-// Lane Polynomial Modeling & Geometry
+// Lane Polynomial Modeling & Geometry (BEV Pixels & Metric Fallback)
 // ─────────────────────────────────────────────
 
+function isBoundaryZero(boundary) {
+  if (!boundary) return true;
+  return (
+    (Number(boundary.c0) || 0) === 0 &&
+    (Number(boundary.c1) || 0) === 0 &&
+    (Number(boundary.c2) || 0) === 0 &&
+    (Number(boundary.c3) || 0) === 0
+  );
+}
+
 /**
- * Sample 2nd-degree polynomial (with optional 3rd degree):
+ * When no valid lane is detected, lane_id === 0 and all coefficients (c0, c1, c2) are 0.
+ */
+function isLaneValid(lane) {
+  if (!lane) return false;
+  const id = Number(lane.lane_id) || 0;
+  if (
+    id === 0 &&
+    isBoundaryZero(lane.left_boundary) &&
+    isBoundaryZero(lane.right_boundary) &&
+    isBoundaryZero(lane.centerline)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Detect BEV 640x480 pixel coordinate space vs metric vehicle coordinates:
+ * BEV pixel space when lane_id > 0 OR Math.abs(c0) > 10.0.
+ */
+function isLaneBEV(lane) {
+  if (!lane) return false;
+  if ((Number(lane.lane_id) || 0) > 0) return true;
+  const boundaries = [lane.centerline, lane.left_boundary, lane.right_boundary];
+  return boundaries.some((b) => b && Math.abs(Number(b.c0) || 0) > 10.0);
+}
+
+/**
+ * Sample BEV pixel polynomial strictly within y_bev in [0, 480]:
+ *   x_bev = c0 + c1 * y_bev + c2 * y_bev^2
+ *   x_fwd = lookahead_distance + (480.0 - y_bev) * 0.00084
+ *   y_right = (x_bev - 320.0) * 0.00084
+ * Never extrapolates past y_bev > 480.
+ */
+function sampleBEVPolynomial(boundary, lookaheadDistance = getLookaheadDistance(), step = BEV_Y_STEP_PX) {
+  if (!boundary || boundary.valid === false) return null;
+
+  const c0 = Number(boundary.c0) || 0;
+  const c1 = Number(boundary.c1) || 0;
+  const c2 = Number(boundary.c2) || 0;
+
+  const pts = [];
+  for (let yBev = BEV_FRAME_BOTTOM_Y; yBev >= 0; yBev -= step) {
+    const yb = Math.max(0, Math.min(BEV_FRAME_BOTTOM_Y, yBev));
+    const xBev = c0 + c1 * yb + c2 * yb * yb;
+    const xFwd = lookaheadDistance + (BEV_FRAME_BOTTOM_Y - yb) * METERS_PER_BEV_PIXEL;
+    const yRight = (xBev - BEV_CENTER_X) * METERS_PER_BEV_PIXEL;
+    pts.push(toThree(xFwd, yRight, 0));
+  }
+  if (BEV_FRAME_BOTTOM_Y % step !== 0) {
+    const xBev = c0;
+    const xFwd = lookaheadDistance + BEV_FRAME_BOTTOM_Y * METERS_PER_BEV_PIXEL;
+    const yRight = (xBev - BEV_CENTER_X) * METERS_PER_BEV_PIXEL;
+    pts.push(toThree(xFwd, yRight, 0));
+  }
+  return pts;
+}
+
+/**
+ * Sample synthetic metric 2nd-degree polynomial (with optional 3rd degree):
  *   y(x) = c0 + c1*x + c2*x^2 + c3*x^3
  *
  * x = forward longitudinal distance along path in meters (x >= 0)
  * y = lateral position in meters (+ right, - left)
- *
- * Samples x from xMin to xMax in step increments (default 0.2m to 5.0m in 0.1m)
  */
-function samplePolynomial(boundary, xMin = LANE_SAMPLE_RANGE[0], xMax = LANE_SAMPLE_RANGE[1], step = LANE_SAMPLE_STEP) {
+function sampleMetricPolynomial(boundary, xMin = LANE_SAMPLE_RANGE[0], xMax = LANE_SAMPLE_RANGE[1], step = LANE_SAMPLE_STEP) {
   if (!boundary || boundary.valid === false) return null;
 
   const c0 = Number(boundary.c0) || 0;
@@ -557,7 +648,7 @@ function samplePolynomial(boundary, xMin = LANE_SAMPLE_RANGE[0], xMax = LANE_SAM
   return pts;
 }
 
-function buildLaneLine(points, color, dashed = false) {
+function buildLaneLine(points, color, dashed = false, opacity = null) {
   if (!points || points.length < 2) return null;
 
   const geo = new THREE.BufferGeometry().setFromPoints(points);
@@ -565,16 +656,16 @@ function buildLaneLine(points, color, dashed = false) {
   if (dashed) {
     mat = new THREE.LineDashedMaterial({
       color,
-      dashSize: 0.14,
-      gapSize: 0.10,
+      dashSize: 0.08,
+      gapSize: 0.06,
       transparent: true,
-      opacity: 0.85,
+      opacity: opacity ?? 0.85,
     });
   } else {
     mat = new THREE.LineBasicMaterial({
       color,
       transparent: true,
-      opacity: 0.95,
+      opacity: opacity ?? 0.95,
     });
   }
 
@@ -614,14 +705,80 @@ function buildLaneFill(leftPts, rightPts, isEgo = false) {
   return new THREE.Mesh(geo, mat);
 }
 
-function buildLaneGeometry(lane, isEgo = false) {
-  const group = new THREE.Group();
-  const xMin = LANE_SAMPLE_RANGE[0];
-  const xMax = LANE_SAMPLE_RANGE[1];
+/**
+ * Visually indicate the [0, lookahead_distance] camera blind zone without extrapolating
+ * the BEV quadratic polynomial into y_bev > 480.
+ */
+function buildBlindZoneIndicator(leftPts, rightPts, lookahead) {
+  if (lookahead <= 0.01 || !leftPts?.length || !rightPts?.length) return null;
 
-  const leftPts   = samplePolynomial(lane.left_boundary,  xMin, xMax);
-  const rightPts  = samplePolynomial(lane.right_boundary, xMin, xMax);
-  const centerPts = samplePolynomial(lane.centerline,    xMin, xMax);
+  const group = new THREE.Group();
+  const yLeftStart = leftPts[0].x;   // Three.js X is vehicle +Y right
+  const yRightStart = rightPts[0].x;
+
+  // Translucent blind-zone quad between x_fwd=0 and x_fwd=lookahead
+  const vertices = [
+    yLeftStart,  0.0006, 0,
+    yRightStart, 0.0006, 0,
+    yLeftStart,  0.0006, -lookahead,
+    yRightStart, 0.0006, -lookahead,
+  ];
+  const indices = [0, 1, 2, 1, 3, 2];
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  geo.setIndex(indices);
+  const mat = new THREE.MeshBasicMaterial({
+    color: 0x334155,
+    transparent: true,
+    opacity: 0.12,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  group.add(new THREE.Mesh(geo, mat));
+
+  // Faint dashed blind-zone guide lines connecting x_fwd=0 to BEV bottom edge
+  for (const xThree of [yLeftStart, yRightStart]) {
+    const guide = buildLaneLine(
+      [new THREE.Vector3(xThree, 0.002, 0), new THREE.Vector3(xThree, 0.002, -lookahead)],
+      0x64748B,
+      true,
+      0.4
+    );
+    if (guide) group.add(guide);
+  }
+
+  // Transverse dashed line at x_fwd = lookahead marking BEV y_bev = 480 start
+  const fovLine = buildLaneLine(
+    [new THREE.Vector3(yLeftStart, 0.0025, -lookahead), new THREE.Vector3(yRightStart, 0.0025, -lookahead)],
+    0x64748B,
+    true,
+    0.55
+  );
+  if (fovLine) group.add(fovLine);
+
+  return group;
+}
+
+function buildLaneGeometry(lane, isEgo = false) {
+  if (!isLaneValid(lane)) return null;
+
+  const group = new THREE.Group();
+  const useBEV = isLaneBEV(lane);
+  const lookahead = getLookaheadDistance();
+
+  const sampleFn = useBEV
+    ? (b) => sampleBEVPolynomial(b, lookahead)
+    : (b) => sampleMetricPolynomial(b, LANE_SAMPLE_RANGE[0], LANE_SAMPLE_RANGE[1]);
+
+  const leftPts   = sampleFn(lane.left_boundary);
+  const rightPts  = sampleFn(lane.right_boundary);
+  const centerPts = sampleFn(lane.centerline);
+
+  // Blind zone indicator for BEV lanes [0, lookahead_distance]
+  if (useBEV && isEgo && lookahead > 0) {
+    const blindZone = buildBlindZoneIndicator(leftPts, rightPts, lookahead);
+    if (blindZone) group.add(blindZone);
+  }
 
   // Surface corridor fill
   const fill = buildLaneFill(leftPts, rightPts, isEgo);
@@ -664,17 +821,75 @@ function buildLaneGeometry(lane, isEgo = false) {
 // Obstacle 3D Bounding Boxes
 // ─────────────────────────────────────────────
 
+function isStopSignLabel(label = '') {
+  const l = String(label).toLowerCase().trim();
+  return l === 'stop sign' || l === 'stop_sign' || l.includes('stop sign') || l.includes('stop_sign');
+}
+
 function getObjectColor(label = '') {
   const l = String(label).toLowerCase();
+  if (isStopSignLabel(l) || l.includes('sign')) return COLORS.stopSign;
   if (['vehicle', 'car', 'truck', 'bus', 'van'].some(k => l.includes(k))) return COLORS.vehicle;
   if (['pedestrian', 'person', 'walker'].some(k => l.includes(k))) return COLORS.pedestrian;
   if (['bottle', 'cup', 'can'].some(k => l.includes(k))) return COLORS.bottle;
   if (['cyclist', 'bicycle', 'bike'].some(k => l.includes(k))) return COLORS.cyclist;
-  if (['stop_sign', 'sign'].some(k => l.includes(k))) return COLORS.stopSign;
   return COLORS.obstacle;
 }
 
+function buildStopSignObstacle(obj) {
+  const group = new THREE.Group();
+
+  const posX = obj.position?.x ?? 0;
+  const posY = obj.position?.y ?? 0;
+  const posZ = obj.position?.z ?? 0;
+  const pos = toThree(posX, posY, posZ);
+
+  const signHeight = Math.max(pos.y + (obj.height ? obj.height * 0.5 : 0), 0.30);
+
+  // Octagonal stop sign plate facing vehicle
+  const octGeo = new THREE.CylinderGeometry(0.06, 0.06, 0.008, 8);
+  const octMat = new THREE.MeshStandardMaterial({
+    color: 0xDC2626,
+    emissive: new THREE.Color(0x991B1B),
+    emissiveIntensity: 0.55,
+    roughness: 0.35,
+  });
+  const oct = new THREE.Mesh(octGeo, octMat);
+  oct.rotation.y = Math.PI / 8;
+  oct.rotation.x = Math.PI / 2;
+  group.add(oct);
+
+  // White octagonal rim highlight
+  const edges = new THREE.EdgesGeometry(octGeo);
+  const rim = new THREE.LineSegments(
+    edges,
+    new THREE.LineBasicMaterial({ color: 0xFFFFFF, transparent: true, opacity: 0.85 })
+  );
+  rim.rotation.copy(oct.rotation);
+  group.add(rim);
+
+  // Support post down to ground (Three.js y = 0)
+  const postGeo = new THREE.CylinderGeometry(0.006, 0.006, signHeight, 8);
+  const postMat = new THREE.MeshStandardMaterial({ color: 0x94A3B8, roughness: 0.6 });
+  const post = new THREE.Mesh(postGeo, postMat);
+  post.position.y = -signHeight / 2;
+  group.add(post);
+
+  // Label sprite with ID & confidence
+  const confPct = ((obj.confidence ?? 0) * 100).toFixed(0);
+  const label = makeTextSprite(`STOP SIGN #${obj.id ?? 0} ${confPct}%`, 0xEF4444);
+  label.position.set(0, 0.10, 0);
+  group.add(label);
+
+  group.position.set(pos.x, signHeight, pos.z);
+  return group;
+}
+
 function buildObstacleBBox(obj) {
+  if (isStopSignLabel(obj.label)) {
+    return buildStopSignObstacle(obj);
+  }
+
   const group = new THREE.Group();
   const color = getObjectColor(obj.label);
 
@@ -813,67 +1028,6 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.lineTo(x, y + r);
   ctx.quadraticCurveTo(x, y, x + r, y);
   ctx.closePath();
-}
-
-// ─────────────────────────────────────────────
-// Traffic Signs
-// ─────────────────────────────────────────────
-
-function buildTrafficSign(sign) {
-  const group = new THREE.Group();
-
-  const posX = sign.position?.x ?? 0;
-  const posY = sign.position?.y ?? 0;
-  const posZ = sign.position?.z ?? 0;
-  const pos = toThree(posX, posY, posZ);
-
-  const signHeight = Math.max(pos.y, 0.35);
-
-  if (sign.type === 'STOP_SIGN' || (sign.type && sign.type.includes('STOP'))) {
-    // Octagonal stop sign plate
-    const octGeo = new THREE.CylinderGeometry(0.06, 0.06, 0.006, 8);
-    const octMat = new THREE.MeshStandardMaterial({
-      color: 0xCC0000,
-      emissive: new THREE.Color(0x990000),
-      emissiveIntensity: 0.5,
-      roughness: 0.4,
-    });
-    const oct = new THREE.Mesh(octGeo, octMat);
-    oct.rotation.y = Math.PI / 8;
-    oct.rotation.x = Math.PI / 2;
-    group.add(oct);
-
-    // Support post down to ground
-    const postGeo = new THREE.CylinderGeometry(0.006, 0.006, signHeight, 8);
-    const postMat = new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.7 });
-    const post = new THREE.Mesh(postGeo, postMat);
-    post.position.y = -signHeight / 2;
-    group.add(post);
-
-    // "STOP" sprite
-    const label = makeTextSprite('STOP', 0xFF4444);
-    label.position.set(0, 0.09, 0);
-    group.add(label);
-  } else {
-    // Generic diamond/rectangle sign
-    const signGeo = new THREE.BoxGeometry(0.08, 0.08, 0.006);
-    const signMat = new THREE.MeshStandardMaterial({ color: 0xF59E0B, roughness: 0.5 });
-    const signMesh = new THREE.Mesh(signGeo, signMat);
-    group.add(signMesh);
-
-    const postGeo = new THREE.CylinderGeometry(0.006, 0.006, signHeight, 8);
-    const postMat = new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.7 });
-    const post = new THREE.Mesh(postGeo, postMat);
-    post.position.y = -signHeight / 2;
-    group.add(post);
-
-    const label = makeTextSprite((sign.type || 'SIGN').replace('_', ' '), 0xF59E0B);
-    label.position.set(0, 0.09, 0);
-    group.add(label);
-  }
-
-  group.position.set(pos.x, signHeight, pos.z);
-  return group;
 }
 
 // ─────────────────────────────────────────────
@@ -1024,10 +1178,10 @@ function buildTrajectoryGeometry(trajectory) {
     ring.position.set(lastTPt.x, 0.020, lastTPt.z);
     group.add(ring);
 
-    // Floating billboard label
+    // Floating billboard label (raw target_velocity; may be m/s or motor effort %)
     const tagText = isEmergency
       ? 'EMERGENCY STOP'
-      : `v_tgt: ${(lastPt.target_velocity ?? 0).toFixed(1)} m/s`;
+      : `v_tgt: ${Number(lastPt.target_velocity ?? 0).toFixed(2)}`;
     const labelSprite = makeTextSprite(tagText, isEmergency ? 0xEF4444 : 0x00F5D4);
     labelSprite.position.set(lastTPt.x, 0.14, lastTPt.z);
     labelSprite.scale.set(0.38, 0.09, 1);
@@ -1038,10 +1192,109 @@ function buildTrajectoryGeometry(trajectory) {
 }
 
 // ─────────────────────────────────────────────
+// Vehicle Control Command Arrow Geometry (Subtle Red Indicator)
+// ─────────────────────────────────────────────
+
+function buildControlCommandGeometry(command, egoState) {
+  if (!command) return null;
+
+  const group = new THREE.Group();
+
+  const targetSteer = Number(command.target_steering_angle) || 0;
+  const targetVel = Number(command.target_velocity) || 0;
+  const isEmergencyBrake = Boolean(command.emergency_brake);
+
+  // Subtle red color: standard active is #EF4444, emergency brake is intense crimson #DC2626
+  const arrowColor = isEmergencyBrake ? 0xDC2626 : 0xEF4444;
+  const emissiveColor = isEmergencyBrake ? 0xFF1111 : 0xEF4444;
+
+  // Origin at vehicle's front bumper, hovering slightly above ground
+  // Vehicle front bumper is at Three.js Z = -0.165m, Y = 0.035m (wheel hub height), X = 0
+  const origin = new THREE.Vector3(0, 0.035, -0.165);
+
+  // In vehicle frame (+X=fwd, +Y=right), direction vector is (cos(steer), sin(steer), 0).
+  // In Three.js: X = Y_veh = sin(steer), Y = 0, Z = -X_veh = -cos(steer).
+  const dir = new THREE.Vector3(
+    Math.sin(targetSteer),
+    0,
+    -Math.cos(targetSteer)
+  ).normalize();
+
+  // Length scaled gracefully with target velocity (subtle: between 0.40m and 0.65m)
+  const length = isEmergencyBrake
+    ? 0.35
+    : Math.min(Math.max(0.42, 0.38 + targetVel * 0.12), 0.65);
+
+  const headLength = 0.09;
+  const headRadius = 0.022;
+  const shaftLength = Math.max(0.06, length - headLength);
+  const shaftRadius = 0.0055;
+
+  // 1. Sleek 3D Cylinder Shaft
+  const shaftGeo = new THREE.CylinderGeometry(shaftRadius, shaftRadius, shaftLength, 12);
+  const shaftMat = new THREE.MeshStandardMaterial({
+    color: arrowColor,
+    emissive: emissiveColor,
+    emissiveIntensity: isEmergencyBrake ? 0.95 : 0.55,
+    roughness: 0.25,
+    metalness: 0.15,
+    transparent: true,
+    opacity: 0.88,
+  });
+  const shaft = new THREE.Mesh(shaftGeo, shaftMat);
+  const shaftMid = origin.clone().add(dir.clone().multiplyScalar(shaftLength / 2));
+  shaft.position.copy(shaftMid);
+  shaft.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+  group.add(shaft);
+
+  // 2. Sleek 3D Cone Head
+  const coneGeo = new THREE.ConeGeometry(headRadius, headLength, 16);
+  const coneMat = new THREE.MeshStandardMaterial({
+    color: arrowColor,
+    emissive: emissiveColor,
+    emissiveIntensity: isEmergencyBrake ? 1.0 : 0.70,
+    roughness: 0.2,
+    metalness: 0.2,
+    transparent: true,
+    opacity: 0.92,
+  });
+  const cone = new THREE.Mesh(coneGeo, coneMat);
+  const conePos = origin.clone().add(dir.clone().multiplyScalar(shaftLength + headLength / 2));
+  cone.position.copy(conePos);
+  cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+  group.add(cone);
+
+  // 3. Ground Anchor Ring at Origin (front bumper)
+  const ringGeo = new THREE.RingGeometry(0.015, 0.028, 20);
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: arrowColor,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: isEmergencyBrake ? 0.85 : 0.55,
+  });
+  const ring = new THREE.Mesh(ringGeo, ringMat);
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.set(origin.x, 0.022, origin.z);
+  group.add(ring);
+
+  // 4. Subtle Floating Label Tag
+  const deg = (targetSteer * (180 / Math.PI)).toFixed(1);
+  const sign = targetSteer > 0.001 ? '+' : '';
+  const labelText = isEmergencyBrake ? 'E-BRAKE' : `CMD: ${sign}${deg}°`;
+  const labelSprite = makeTextSprite(labelText, arrowColor);
+  labelSprite.position.copy(origin.clone().add(dir.clone().multiplyScalar(length * 0.52)));
+  labelSprite.position.y += 0.06;
+  labelSprite.scale.set(0.24, 0.06, 1);
+  group.add(labelSprite);
+
+  return group;
+}
+
+// ─────────────────────────────────────────────
 // 2D Camera Viewfinder Overlay (640×480 Camera Space)
 // ─────────────────────────────────────────────
 
-function render2DCameraView(obstacles = [], signs = [], trajectory = null) {
+function render2DCameraView(obstacles = [], trajectory = null, controlCommand = null) {
   const canvas = document.getElementById('cam2d-canvas');
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
@@ -1161,13 +1414,11 @@ function render2DCameraView(obstacles = [], signs = [], trajectory = null) {
     for (const p of trajectory.points) {
       const px = Number(p.x) || 0;
       const py = Number(p.y) || 0;
-      if (px < 0.05) continue; // skip points at or behind camera
+      if (px < 0.0) continue; // skip points behind camera
 
       // Ground plane perspective projection into 640x480 camera view
       const camX = 320 + (py * 300) / (px + 0.2);
       const camY = 240 + 190 / (px + 0.3);
-
-      if (camX < 0 || camX > w || camY < 0 || camY > h) continue;
 
       if (!started) {
         ctx.moveTo(camX, camY);
@@ -1196,11 +1447,52 @@ function render2DCameraView(obstacles = [], signs = [], trajectory = null) {
     }
   }
 
+  // Draw Subtle Red Control Command Vector on 2D Camera Viewfinder
+  if (controlCommand) {
+    const steer = Number(controlCommand.target_steering_angle) || 0;
+    const isEbrake = Boolean(controlCommand.emergency_brake);
+    const cmdColor = isEbrake ? '#DC2626' : '#EF4444';
+
+    // Origin at bottom-center of viewfinder
+    const startX = w / 2;
+    const startY = h - 22;
+    const arrowLen = 42;
+
+    const endX = startX + Math.sin(steer) * arrowLen * 1.5;
+    const endY = startY - Math.cos(steer) * arrowLen;
+
+    ctx.strokeStyle = cmdColor;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.lineTo(endX, endY);
+    ctx.stroke();
+
+    // Arrowhead
+    const angle = Math.atan2(endY - startY, endX - startX);
+    ctx.fillStyle = cmdColor;
+    ctx.beginPath();
+    ctx.moveTo(endX, endY);
+    ctx.lineTo(endX - 9 * Math.cos(angle - Math.PI / 6), endY - 9 * Math.sin(angle - Math.PI / 6));
+    ctx.lineTo(endX - 9 * Math.cos(angle + Math.PI / 6), endY - 9 * Math.sin(angle + Math.PI / 6));
+    ctx.closePath();
+    ctx.fill();
+
+    // Subtle label next to arrowhead
+    const deg = (steer * (180 / Math.PI)).toFixed(1);
+    const sign = steer > 0.001 ? '+' : '';
+    const cmdLabel = isEbrake ? 'CMD: E-BRAKE' : `CMD: ${sign}${deg}°`;
+    ctx.font = 'bold 10px JetBrains Mono, monospace';
+    ctx.fillStyle = cmdColor;
+    ctx.fillText(cmdLabel, endX + 6, endY + 3);
+  }
+
   // Update footer count
   const countEl = document.getElementById('cam2d-box-count');
   if (countEl) {
     const trajCount = trajectory && Array.isArray(trajectory.points) ? trajectory.points.length : 0;
-    countEl.textContent = `${boxCount} BBoxes | ${trajCount} Traj Pts`;
+    const cmdStr = controlCommand ? ' | CMD Active' : '';
+    countEl.textContent = `${boxCount} BBoxes | ${trajCount} Traj Pts${cmdStr}`;
   }
 }
 
@@ -1239,41 +1531,39 @@ function buildSceneFromWorldModel(wm) {
   // ── Lanes ──
   let laneCount = 0;
 
-  if (wm.current_lane) {
+  if (isLaneValid(wm.current_lane)) {
     const laneGeo = buildLaneGeometry(wm.current_lane, true);
-    scene.add(laneGeo);
-    sceneObjects.push(laneGeo);
-    laneCount++;
+    if (laneGeo) {
+      scene.add(laneGeo);
+      sceneObjects.push(laneGeo);
+      laneCount++;
+    }
   }
 
-  if (wm.left_neighbor_lane) {
+  if (isLaneValid(wm.left_neighbor_lane)) {
     const laneGeo = buildLaneGeometry(wm.left_neighbor_lane, false);
-    scene.add(laneGeo);
-    sceneObjects.push(laneGeo);
-    laneCount++;
+    if (laneGeo) {
+      scene.add(laneGeo);
+      sceneObjects.push(laneGeo);
+      laneCount++;
+    }
   }
 
-  if (wm.right_neighbor_lane) {
+  if (isLaneValid(wm.right_neighbor_lane)) {
     const laneGeo = buildLaneGeometry(wm.right_neighbor_lane, false);
-    scene.add(laneGeo);
-    sceneObjects.push(laneGeo);
-    laneCount++;
+    if (laneGeo) {
+      scene.add(laneGeo);
+      sceneObjects.push(laneGeo);
+      laneCount++;
+    }
   }
 
-  // ── Obstacles ──
+  // ── Obstacles (includes stop signs with label === "stop sign") ──
   const obstacles = wm.obstacles || [];
   for (const obs of obstacles) {
     const bbox = buildObstacleBBox(obs);
     scene.add(bbox);
     sceneObjects.push(bbox);
-  }
-
-  // ── Traffic Signs ──
-  const signs = wm.traffic_signs || [];
-  for (const sign of signs) {
-    const signMesh = buildTrafficSign(sign);
-    scene.add(signMesh);
-    sceneObjects.push(signMesh);
   }
 
   // ── Planned Trajectory ──
@@ -1285,8 +1575,17 @@ function buildSceneFromWorldModel(wm) {
     }
   }
 
+  // ── Control Command Arrow ──
+  if (wm.control_command) {
+    const cmdMesh = buildControlCommandGeometry(wm.control_command, wm.ego_state);
+    if (cmdMesh) {
+      scene.add(cmdMesh);
+      sceneObjects.push(cmdMesh);
+    }
+  }
+
   // ── Update 2D Camera Viewfinder ──
-  render2DCameraView(obstacles, signs, wm.trajectory);
+  render2DCameraView(obstacles, wm.trajectory, wm.control_command);
 
   // ── Update HUDs and Side Panels ──
   updateHUD(wm, laneCount);
@@ -1332,9 +1631,6 @@ function updateHUD(wm, laneCount) {
   const hudObs = document.getElementById('hud-objects');
   if (hudObs) hudObs.textContent = (wm.obstacles || []).length;
 
-  const hudSigns = document.getElementById('hud-signs');
-  if (hudSigns) hudSigns.textContent = (wm.traffic_signs || []).length;
-
   const hudLanes = document.getElementById('hud-lanes');
   if (hudLanes) hudLanes.textContent = laneCount;
 
@@ -1353,6 +1649,27 @@ function updateHUD(wm, laneCount) {
     } else {
       hudTraj.textContent = '—';
       hudTraj.style.color = '';
+    }
+  }
+
+  // Viewport top-right control command status
+  const hudCmd = document.getElementById('hud-cmd');
+  if (hudCmd) {
+    if (wm.control_command) {
+      const cmd = wm.control_command;
+      const steer = Number(cmd.target_steering_angle) || 0;
+      const deg = (steer * (180 / Math.PI)).toFixed(1);
+      const sign = steer > 0.001 ? '+' : '';
+      if (cmd.emergency_brake) {
+        hudCmd.textContent = 'E-BRAKE';
+        hudCmd.style.color = '#EF4444';
+      } else {
+        hudCmd.textContent = `δ ${sign}${deg}°`;
+        hudCmd.style.color = '#EF4444';
+      }
+    } else {
+      hudCmd.textContent = '—';
+      hudCmd.style.color = '';
     }
   }
 }
@@ -1388,36 +1705,61 @@ function updateDashboard(wm) {
   const dashYawDeg = document.getElementById('dash-yaw-deg');
   if (dashYawDeg) dashYawDeg.textContent = (yaw * (180 / Math.PI)).toFixed(1) + '°';
 
-  // Lane polynomial equations display: y = c0 + c1*x + c2*x^2
-  if (wm.current_lane) {
+  // Lane polynomial equations display (BEV 640x480 pixel vs metric fallback)
+  const polyModeBadge = document.getElementById('poly-mode-badge');
+  const polyRangeEl = document.getElementById('poly-range');
+  const leftEq = document.getElementById('poly-left-eq');
+  const centerEq = document.getElementById('poly-center-eq');
+  const rightEq = document.getElementById('poly-right-eq');
+  const laneWidthEl = document.getElementById('poly-lane-width');
+
+  if (isLaneValid(wm.current_lane)) {
     const lane = wm.current_lane;
+    const useBEV = isLaneBEV(lane);
+    const lookahead = getLookaheadDistance();
+
+    if (polyModeBadge) polyModeBadge.textContent = useBEV ? 'BEV 640×480' : 'Metric (m)';
+    if (polyRangeEl) {
+      polyRangeEl.textContent = useBEV
+        ? `y_bev: 480 → 0 px (+${lookahead.toFixed(2)}m)`
+        : 'x: 0.2m → 5.0m (Δ0.1m)';
+    }
 
     const formatPoly = (b) => {
       if (!b) return '—';
-      const c0 = (b.c0 ?? 0).toFixed(3);
-      const c1 = (b.c1 ?? 0) >= 0 ? `+ ${(b.c1 ?? 0).toFixed(3)}x` : `- ${Math.abs(b.c1).toFixed(3)}x`;
-      const c2 = (b.c2 ?? 0) >= 0 ? `+ ${(b.c2 ?? 0).toFixed(4)}x²` : `- ${Math.abs(b.c2).toFixed(4)}x²`;
-      return `y = ${c0} ${c1} ${c2}`;
+      const depVar = useBEV ? 'x' : 'y';
+      const indVar = useBEV ? 'y' : 'x';
+      const c0 = (Number(b.c0) || 0).toFixed(useBEV ? 1 : 3);
+      const c1Num = Number(b.c1) || 0;
+      const c2Num = Number(b.c2) || 0;
+      const c1 = c1Num >= 0
+        ? `+ ${c1Num.toFixed(useBEV ? 4 : 3)}${indVar}`
+        : `- ${Math.abs(c1Num).toFixed(useBEV ? 4 : 3)}${indVar}`;
+      const c2 = c2Num >= 0
+        ? `+ ${c2Num.toFixed(useBEV ? 6 : 4)}${indVar}²`
+        : `- ${Math.abs(c2Num).toFixed(useBEV ? 6 : 4)}${indVar}²`;
+      return `${depVar} = ${c0} ${c1} ${c2}`;
     };
 
-    const leftEq = document.getElementById('poly-left-eq');
     if (leftEq) leftEq.textContent = formatPoly(lane.left_boundary);
-
-    const centerEq = document.getElementById('poly-center-eq');
     if (centerEq) centerEq.textContent = formatPoly(lane.centerline);
-
-    const rightEq = document.getElementById('poly-right-eq');
     if (rightEq) rightEq.textContent = formatPoly(lane.right_boundary);
-
-    const laneWidthEl = document.getElementById('poly-lane-width');
-    if (laneWidthEl) laneWidthEl.textContent = (lane.lane_width?.toFixed(2) ?? '0.50') + 'm';
+    if (laneWidthEl) laneWidthEl.textContent = (lane.lane_width != null ? Number(lane.lane_width).toFixed(2) : '0.27') + 'm';
+  } else {
+    if (polyModeBadge) polyModeBadge.textContent = 'No Lane';
+    if (polyRangeEl) polyRangeEl.textContent = '—';
+    if (leftEq) leftEq.textContent = '— (No valid lane)';
+    if (centerEq) centerEq.textContent = '— (No valid lane)';
+    if (rightEq) rightEq.textContent = '— (No valid lane)';
+    if (laneWidthEl) laneWidthEl.textContent = '—';
   }
 
   // Planned Trajectory Card
   const trajCard = document.getElementById('dash-traj-card');
   const trajPill = document.getElementById('traj-status-pill');
   const trajTargetVel = document.getElementById('traj-target-vel');
-  const trajTargetVelKmh = document.getElementById('traj-target-vel-kmh');
+  const trajTargetVelUnit = document.getElementById('traj-target-vel-unit');
+  const trajTargetVelSub = document.getElementById('traj-target-vel-sub');
   const trajLookahead = document.getElementById('traj-lookahead');
   const trajPointsCount = document.getElementById('traj-points-count');
   const trajEndYaw = document.getElementById('traj-end-yaw');
@@ -1428,10 +1770,12 @@ function updateDashboard(wm) {
   if (wm.trajectory && Array.isArray(wm.trajectory.points) && wm.trajectory.points.length > 0) {
     const pts = wm.trajectory.points;
     const isEmergency = Boolean(wm.trajectory.is_emergency_stop);
+    const firstPt = pts[0];
     const lastPt = pts[pts.length - 1];
     const lookaheadDist = Math.sqrt((lastPt.x || 0) ** 2 + (lastPt.y || 0) ** 2);
-    const targetVel = lastPt.target_velocity ?? 0;
-    const endYaw = lastPt.yaw ?? 0;
+    const firstVel = Number(firstPt.target_velocity) || 0;
+    const targetVel = Number(lastPt.target_velocity) || 0;
+    const endYaw = Number(lastPt.yaw) || 0;
 
     if (trajPill) {
       trajPill.textContent = isEmergency ? 'E-STOP' : 'Active';
@@ -1448,7 +1792,8 @@ function updateDashboard(wm) {
     }
 
     if (trajTargetVel) trajTargetVel.textContent = targetVel.toFixed(2);
-    if (trajTargetVelKmh) trajTargetVelKmh.textContent = (targetVel * 3.6).toFixed(1) + ' km/h';
+    if (trajTargetVelUnit) trajTargetVelUnit.textContent = 'val';
+    if (trajTargetVelSub) trajTargetVelSub.textContent = `${firstVel.toFixed(2)} → ${targetVel.toFixed(2)}`;
     if (trajLookahead) trajLookahead.textContent = lookaheadDist.toFixed(2);
     if (trajPointsCount) trajPointsCount.textContent = `${pts.length} waypoints`;
     if (trajEndYaw) trajEndYaw.textContent = endYaw.toFixed(3);
@@ -1476,7 +1821,8 @@ function updateDashboard(wm) {
       trajPill.style.color = '';
     }
     if (trajTargetVel) trajTargetVel.textContent = '0.00';
-    if (trajTargetVelKmh) trajTargetVelKmh.textContent = '0.0 km/h';
+    if (trajTargetVelUnit) trajTargetVelUnit.textContent = 'val';
+    if (trajTargetVelSub) trajTargetVelSub.textContent = 'Raw Target';
     if (trajLookahead) trajLookahead.textContent = '0.00';
     if (trajPointsCount) trajPointsCount.textContent = '0 waypoints';
     if (trajEndYaw) trajEndYaw.textContent = '0.000';
@@ -1492,6 +1838,22 @@ function updateDashboard(wm) {
     if (trajCard) trajCard.classList.remove('emergency');
   }
 
+  // Live Raw JSON Card
+  const rawJsonEl = document.getElementById('live-raw-json');
+  const rawJsonMeta = document.getElementById('raw-json-meta');
+  if (rawJsonEl) {
+    const prevTop = rawJsonEl.scrollTop;
+    const prevLeft = rawJsonEl.scrollLeft;
+    const formatted = JSON.stringify(wm, null, 2);
+    rawJsonEl.textContent = formatted;
+    rawJsonEl.scrollTop = prevTop;
+    rawJsonEl.scrollLeft = prevLeft;
+    if (rawJsonMeta) {
+      const seqLabel = wm.frame_seq != null ? `#${wm.frame_seq}` : 'Frame';
+      rawJsonMeta.textContent = `${seqLabel} • ${formatted.length} B`;
+    }
+  }
+
   // Total frames in card
   const totalFramesEl = document.getElementById('card-total-frames');
   if (totalFramesEl && streamClient) {
@@ -1500,7 +1862,7 @@ function updateDashboard(wm) {
 }
 
 // ─────────────────────────────────────────────
-// Side Panel (Objects, Signs, Lanes, Trajectory) Updates
+// Side Panel (Objects, Lanes, Trajectory, Command) Updates
 // ─────────────────────────────────────────────
 
 function confClass(c) {
@@ -1511,9 +1873,54 @@ function confClass(c) {
 
 function updateSidePanels(wm) {
   updateObjectList(wm.obstacles || []);
-  updateSignList(wm.traffic_signs || []);
   updateLaneInfo(wm);
   updateTrajectoryList(wm.trajectory);
+  updateControlCommandList(wm.control_command);
+}
+
+function updateControlCommandList(command) {
+  const el = document.getElementById('command-list');
+  const countBadge = document.getElementById('count-cmd-badge');
+
+  if (!el) return;
+  if (!command) {
+    if (countBadge) {
+      countBadge.textContent = 'NONE';
+      countBadge.style.color = 'var(--text-disabled)';
+      countBadge.style.borderColor = 'rgba(74, 112, 144, 0.2)';
+      countBadge.style.background = 'rgba(74, 112, 144, 0.1)';
+    }
+    el.innerHTML = '<div class="empty-state">No command active.</div>';
+    return;
+  }
+
+  const isEbrake = Boolean(command.emergency_brake);
+  const steer = Number(command.target_steering_angle) || 0;
+  const steerDeg = (steer * (180 / Math.PI)).toFixed(1);
+  const sign = steer > 0.001 ? '+' : '';
+  const vel = Number(command.target_velocity) || 0;
+  const accel = Number(command.target_acceleration) || 0;
+
+  if (countBadge) {
+    countBadge.textContent = isEbrake ? 'E-BRAKE' : 'ACTIVE';
+    countBadge.style.color = isEbrake ? '#EF4444' : '#F87171';
+    countBadge.style.borderColor = isEbrake ? 'rgba(239, 68, 68, 0.6)' : 'rgba(239, 68, 68, 0.4)';
+    countBadge.style.background = isEbrake ? 'rgba(239, 68, 68, 0.25)' : 'rgba(239, 68, 68, 0.12)';
+  }
+
+  el.innerHTML = `
+    <div class="cmd-card ${isEbrake ? 'emergency' : ''}">
+      <div class="cmd-card-header">
+        <span class="cmd-card-title">${isEbrake ? '⚠ EMERGENCY BRAKE' : 'VEHICLE COMMAND'}</span>
+        <span class="cmd-badge ${isEbrake ? 'emergency' : ''}">${isEbrake ? 'E-STOP' : 'ACTIVE'}</span>
+      </div>
+      <div class="cmd-badges">
+        <span class="cmd-badge">Steer: ${sign}${steerDeg}° (${steer.toFixed(3)} rad)</span>
+        <span class="cmd-badge">Target Vel/%: ${vel.toFixed(2)}</span>
+        <span class="cmd-badge">Accel: ${accel.toFixed(2)}</span>
+      </div>
+    </div>
+  `;
 }
 
 function updateTrajectoryList(trajectory) {
@@ -1532,7 +1939,7 @@ function updateTrajectoryList(trajectory) {
   const isEmergency = Boolean(trajectory.is_emergency_stop);
   const lastPt = pts[pts.length - 1];
   const lookaheadDist = Math.sqrt((lastPt.x || 0) ** 2 + (lastPt.y || 0) ** 2);
-  const targetVel = lastPt.target_velocity ?? 0;
+  const targetVel = Number(lastPt.target_velocity ?? 0);
 
   const pointsRowsHtml = pts.map((p, idx) => {
     const px = (Number(p.x) || 0).toFixed(2);
@@ -1544,7 +1951,7 @@ function updateTrajectoryList(trajectory) {
         <span class="traj-point-idx">#${idx}</span>
         <span class="traj-point-coords">(${px}, ${py})</span>
         <span class="traj-point-yaw font-mono" style="color:var(--text-muted);font-size:9px;">${pyaw}°</span>
-        <span class="traj-point-vel">${pvel} m/s</span>
+        <span class="traj-point-vel">${pvel}</span>
       </div>
     `;
   }).join('');
@@ -1557,7 +1964,7 @@ function updateTrajectoryList(trajectory) {
       </div>
       <div class="traj-badges">
         <span class="traj-badge">Lookahead: ${lookaheadDist.toFixed(2)}m</span>
-        <span class="traj-badge">Target: ${targetVel.toFixed(2)}m/s</span>
+        <span class="traj-badge">Target: ${targetVel.toFixed(2)}</span>
       </div>
       <div class="traj-points-list">
         ${pointsRowsHtml}
@@ -1579,7 +1986,8 @@ function updateObjectList(obstacles) {
 
   el.innerHTML = obstacles.map((obj) => {
     const rawLabel = (obj.label || 'obstacle').toLowerCase();
-    const type = rawLabel.includes('vehicle') ? 'vehicle'
+    const type = isStopSignLabel(rawLabel) ? 'stop-sign'
+      : rawLabel.includes('vehicle') ? 'vehicle'
       : rawLabel.includes('pedestrian') ? 'pedestrian'
       : rawLabel.includes('bottle') ? 'bottle'
       : 'obstacle';
@@ -1618,49 +2026,9 @@ function updateObjectList(obstacles) {
       <div class="object-metrics">
         <div class="metric"><span class="metric-label">Dist</span><span class="metric-value">${dist}m</span></div>
         <div class="metric"><span class="metric-label">Speed</span><span class="metric-value">${speed}m/s</span></div>
-        <div class="metric"><span class="metric-label">L×W×H</span><span class="metric-value">${obj.length?.toFixed(2)}×${obj.width?.toFixed(2)}×${obj.height?.toFixed(2)}m</span></div>
+        <div class="metric"><span class="metric-label">L×W×H</span><span class="metric-value">${(obj.length ?? 0).toFixed(2)}×${(obj.width ?? 0).toFixed(2)}×${(obj.height ?? 0).toFixed(2)}m</span></div>
         <div class="metric"><span class="metric-label">X,Y,Z</span><span class="metric-value">${obj.position?.x?.toFixed(2)}, ${obj.position?.y?.toFixed(2)}, ${obj.position?.z?.toFixed(2)}</span></div>
         <div class="metric bbox-metric"><span class="metric-label">2D BBox</span><span class="metric-value">${bboxStr}</span></div>
-      </div>
-    </div>`;
-  }).join('');
-}
-
-function updateSignList(signs) {
-  const el = document.getElementById('sign-list');
-  const countBadge = document.getElementById('count-signs');
-  if (countBadge) countBadge.textContent = signs.length;
-
-  if (!el) return;
-  if (!signs.length) {
-    el.innerHTML = '<div class="empty-state">No signs detected.</div>';
-    return;
-  }
-
-  el.innerHTML = signs.map((sign, i) => {
-    const dist = sign.distance_along_lane != null
-      ? sign.distance_along_lane.toFixed(2) + 'm'
-      : (sign.position ? Math.sqrt((sign.position.x || 0) ** 2 + (sign.position.y || 0) ** 2).toFixed(2) + 'm' : '—');
-
-    const conf = sign.confidence ?? 0;
-    const confPct = (conf * 100).toFixed(0);
-    const signName = (sign.type || 'STOP_SIGN').replace(/_/g, ' ');
-
-    return `
-    <div class="sign-card" id="sign-card-${i}">
-      <div class="sign-header">
-        <div class="sign-type">
-          <div class="sign-icon">✕</div>
-          ${signName}
-        </div>
-      </div>
-      <div class="confidence-bar-wrap" style="margin-bottom:6px">
-        <div class="confidence-bar"><div class="confidence-fill ${confClass(conf)}" style="width:${confPct}%"></div></div>
-        <span class="confidence-pct">${confPct}%</span>
-      </div>
-      <div class="object-metrics">
-        <div class="metric"><span class="metric-label">Dist</span><span class="metric-value">${dist}</span></div>
-        <div class="metric"><span class="metric-label">X,Y,Z</span><span class="metric-value">${sign.position?.x?.toFixed(2)}, ${sign.position?.y?.toFixed(2)}, ${sign.position?.z?.toFixed(2)}</span></div>
       </div>
     </div>`;
   }).join('');
@@ -1671,12 +2039,14 @@ function updateLaneInfo(wm) {
   if (!el) return;
 
   const renderLane = (lane, name) => {
-    if (!lane) return '';
+    if (!isLaneValid(lane)) return '';
+    const useBEV = isLaneBEV(lane);
     return `
     <div class="lane-card">
       <div class="lane-card-title">${name} (ID: ${lane.lane_id})</div>
       <div class="lane-badges">
-        <span class="lane-badge info">Width: ${lane.lane_width?.toFixed(2)}m</span>
+        <span class="lane-badge info">${useBEV ? 'BEV 640×480' : 'Metric (m)'}</span>
+        <span class="lane-badge info">Width: ${lane.lane_width != null ? Number(lane.lane_width).toFixed(2) : '0.27'}m</span>
         ${lane.can_change_left  ? '<span class="lane-badge yes">← Change Left</span>' : '<span class="lane-badge no">← No Change</span>'}
         ${lane.can_change_right ? '<span class="lane-badge yes">→ Change Right</span>' : '<span class="lane-badge no">→ No Change</span>'}
       </div>
@@ -1689,7 +2059,7 @@ function updateLaneInfo(wm) {
     renderLane(wm.right_neighbor_lane, 'Right Adjacent Lane'),
   ].filter(Boolean).join('');
 
-  el.innerHTML = html || '<div class="empty-state">No lane data.</div>';
+  el.innerHTML = html || '<div class="empty-state">No valid lane detected.</div>';
 }
 
 // ─────────────────────────────────────────────
@@ -1698,50 +2068,194 @@ function updateLaneInfo(wm) {
 
 const SAMPLES = {
   adas_backend: JSON.stringify({
-    "timestamp_us": 123456789,
-    "frame_seq": 42,
+    "timestamp_us": 1729725890123456,
+    "frame_seq": 142,
     "ego_state": {
       "x": 0.0,
       "y": 0.0,
       "yaw": 0.0,
-      "velocity": 0.0,
-      "steering_angle": 0.0
+      "velocity": 0.45,
+      "steering_angle": 0.02
     },
     "current_lane": {
       "lane_id": 1,
-      "lane_width": 0.50,
+      "lane_width": 0.27,
       "can_change_left": true,
       "can_change_right": true,
-      "left_boundary": { "c0": -0.25, "c1": 0.0, "c2": 0.0 },
-      "right_boundary": { "c0": 0.25, "c1": 0.0, "c2": 0.0 },
-      "centerline": { "c0": 0.0, "c1": 0.0, "c2": 0.0 }
+      "centerline":     { "c0": 344.0, "c1": 0.0, "c2": 0.0 },
+      "left_boundary":  { "c0": 183.3, "c1": 0.0, "c2": 0.0 },
+      "right_boundary": { "c0": 504.7, "c1": 0.0, "c2": 0.0 }
     },
     "left_neighbor_lane": null,
     "right_neighbor_lane": null,
     "obstacles": [
       {
         "id": 1,
-        "label": "bottle",
+        "label": "vehicle",
         "confidence": 0.88,
-        "bounding_box": { "x": 120.0, "y": 140.0, "width": 80.0, "height": 160.0 },
-        "position": { "x": 1.50, "y": -0.15, "z": 0.0 },
+        "bounding_box": { "x": 310.0, "y": 215.0, "width": 80.0, "height": 70.0 },
+        "position": { "x": 1.45, "y": 0.02, "z": 0.05 },
         "velocity": { "x": 0.0, "y": 0.0, "z": 0.0 },
-        "length": 0.10,
-        "width": 0.10,
-        "height": 0.25
+        "length": 0.30,
+        "width": 0.17,
+        "height": 0.13
       }
     ],
-    "traffic_signs": [],
     "trajectory": {
-      "timestamp_us": 123456795,
+      "timestamp_us": 1729725890120000,
       "is_emergency_stop": false,
       "points": [
-        { "x": 0.00, "y": 0.00, "yaw": 0.00, "target_velocity": 1.00 },
-        { "x": 0.50, "y": 0.01, "yaw": 0.02, "target_velocity": 1.00 },
-        { "x": 1.00, "y": 0.03, "yaw": 0.04, "target_velocity": 1.00 },
-        { "x": 1.50, "y": 0.06, "yaw": 0.05, "target_velocity": 1.00 },
-        { "x": 2.00, "y": 0.10, "yaw": 0.07, "target_velocity": 1.00 }
+        { "x": 0.00, "y": 0.00, "yaw": 0.02, "target_velocity": 18.0 },
+        { "x": 0.30, "y": 0.01, "yaw": 0.03, "target_velocity": 18.0 },
+        { "x": 0.65, "y": 0.02, "yaw": 0.02, "target_velocity": 18.0 },
+        { "x": 1.00, "y": 0.02, "yaw": 0.00, "target_velocity": 18.0 }
       ]
+    },
+    "control_command": {
+      "timestamp_us": 1729725890123456,
+      "target_steering_angle": 0.0523598,
+      "target_velocity": 18.0,
+      "target_acceleration": 0.0,
+      "emergency_brake": false
+    }
+  }, null, 2),
+
+  curve: JSON.stringify({
+    "timestamp_us": 1729725891800000,
+    "frame_seq": 1400,
+    "ego_state": { "x": 2.0, "y": 0.5, "yaw": 0.12, "velocity": 0.55, "steering_angle": 0.14 },
+    "current_lane": {
+      "lane_id": 1,
+      "lane_width": 0.27,
+      "can_change_left": false,
+      "can_change_right": false,
+      "centerline":     { "c0": 440.0, "c1": -0.05, "c2": -0.0004167 },
+      "left_boundary":  { "c0": 279.3, "c1": -0.05, "c2": -0.0004167 },
+      "right_boundary": { "c0": 600.7, "c1": -0.05, "c2": -0.0004167 }
+    },
+    "left_neighbor_lane": null,
+    "right_neighbor_lane": null,
+    "obstacles": [
+      {
+        "id": 55,
+        "label": "vehicle",
+        "confidence": 0.83,
+        "bounding_box": { "x": 360.0, "y": 210.0, "width": 95.0, "height": 85.0 },
+        "position": { "x": 1.35, "y": 0.28, "z": 0.06 },
+        "velocity": { "x": 0.50, "y": 0.12, "z": 0.0 },
+        "length": 0.30,
+        "width": 0.17,
+        "height": 0.13
+      }
+    ],
+    "trajectory": {
+      "timestamp_us": 1729725891800010,
+      "is_emergency_stop": false,
+      "points": [
+        { "x": 0.00, "y": 0.00, "yaw": 0.05, "target_velocity": 16.0 },
+        { "x": 0.30, "y": 0.01, "yaw": 0.16, "target_velocity": 16.0 },
+        { "x": 0.50, "y": 0.06, "yaw": 0.24, "target_velocity": 16.0 },
+        { "x": 0.70, "y": 0.10, "yaw": 0.30, "target_velocity": 15.0 }
+      ]
+    },
+    "control_command": {
+      "timestamp_us": 1729725891800020,
+      "target_steering_angle": 0.14,
+      "target_velocity": 16.0,
+      "target_acceleration": -0.2,
+      "emergency_brake": false
+    }
+  }, null, 2),
+
+  single_line: JSON.stringify({
+    "timestamp_us": 1729725892400000,
+    "frame_seq": 1510,
+    "ego_state": { "x": 1.2, "y": -0.05, "yaw": -0.04, "velocity": 0.42, "steering_angle": -0.08 },
+    "current_lane": {
+      "lane_id": 1,
+      "lane_width": 0.27,
+      "can_change_left": false,
+      "can_change_right": true,
+      "centerline":     { "c0": 260.0, "c1": 0.09375, "c2": 0.0 },
+      "left_boundary":  { "c0": 99.3,  "c1": 0.09375, "c2": 0.0 },
+      "right_boundary": { "c0": 420.7, "c1": 0.09375, "c2": 0.0 }
+    },
+    "left_neighbor_lane": null,
+    "right_neighbor_lane": null,
+    "obstacles": [],
+    "trajectory": {
+      "timestamp_us": 1729725892400010,
+      "is_emergency_stop": false,
+      "points": [
+        { "x": 0.00, "y": 0.00, "yaw": -0.04, "target_velocity": 15.0 },
+        { "x": 0.30, "y": -0.01, "yaw": -0.08, "target_velocity": 15.0 },
+        { "x": 0.55, "y": -0.03, "yaw": -0.09, "target_velocity": 15.0 },
+        { "x": 0.80, "y": -0.06, "yaw": -0.10, "target_velocity": 15.0 }
+      ]
+    },
+    "control_command": {
+      "timestamp_us": 1729725892400020,
+      "target_steering_angle": -0.085,
+      "target_velocity": 15.0,
+      "target_acceleration": 0.0,
+      "emergency_brake": false
+    }
+  }, null, 2),
+
+  stop_sign: JSON.stringify({
+    "timestamp_us": 1729725893200000,
+    "frame_seq": 1620,
+    "ego_state": { "x": 5.1, "y": 0.0, "yaw": 0.0, "velocity": 0.20, "steering_angle": 0.0 },
+    "current_lane": {
+      "lane_id": 1,
+      "lane_width": 0.27,
+      "can_change_left": false,
+      "can_change_right": false,
+      "centerline":     { "c0": 320.0, "c1": 0.0, "c2": 0.0 },
+      "left_boundary":  { "c0": 159.3, "c1": 0.0, "c2": 0.0 },
+      "right_boundary": { "c0": 480.7, "c1": 0.0, "c2": 0.0 }
+    },
+    "left_neighbor_lane": null,
+    "right_neighbor_lane": null,
+    "obstacles": [
+      {
+        "id": 7,
+        "label": "stop sign",
+        "confidence": 0.96,
+        "bounding_box": { "x": 430.0, "y": 155.0, "width": 56.0, "height": 56.0 },
+        "position": { "x": 1.35, "y": 0.22, "z": 0.18 },
+        "velocity": { "x": 0.0, "y": 0.0, "z": 0.0 },
+        "length": 0.08,
+        "width": 0.08,
+        "height": 0.22
+      },
+      {
+        "id": 42,
+        "label": "vehicle",
+        "confidence": 0.89,
+        "bounding_box": { "x": 280.0, "y": 210.0, "width": 95.0, "height": 85.0 },
+        "position": { "x": 2.10, "y": 0.00, "z": 0.07 },
+        "velocity": { "x": 0.0, "y": 0.0, "z": 0.0 },
+        "length": 0.30,
+        "width": 0.17,
+        "height": 0.13
+      }
+    ],
+    "trajectory": {
+      "timestamp_us": 1729725893200050,
+      "is_emergency_stop": true,
+      "points": [
+        { "x": 0.00, "y": 0.00, "yaw": 0.00, "target_velocity": 5.0 },
+        { "x": 0.35, "y": 0.00, "yaw": 0.00, "target_velocity": 0.0 },
+        { "x": 0.70, "y": 0.00, "yaw": 0.00, "target_velocity": 0.0 }
+      ]
+    },
+    "control_command": {
+      "timestamp_us": 1729725893200060,
+      "target_steering_angle": 0.0,
+      "target_velocity": 0.0,
+      "target_acceleration": -2.5,
+      "emergency_brake": true
     }
   }, null, 2),
 
@@ -1757,7 +2271,7 @@ const SAMPLES = {
     },
     "left_neighbor_lane": null,
     "right_neighbor_lane": {
-      "lane_id": 1, "lane_width": 0.50, "can_change_left": true, "can_change_right": false,
+      "lane_id": 0, "lane_width": 0.50, "can_change_left": true, "can_change_right": false,
       "left_boundary":  { "c0": 0.25, "c1": 0.005, "c2": -0.001 },
       "right_boundary": { "c0": 0.75, "c1": 0.005, "c2": -0.001 },
       "centerline":     { "c0": 0.50, "c1": 0.005, "c2": -0.001 }
@@ -1771,7 +2285,6 @@ const SAMPLES = {
         "length": 0.32, "width": 0.18, "height": 0.14
       }
     ],
-    "traffic_signs": [],
     "trajectory": {
       "timestamp_us": 1726189200123500,
       "is_emergency_stop": false,
@@ -1782,45 +2295,8 @@ const SAMPLES = {
         { "x": 2.25, "y": 0.03, "yaw": 0.045, "target_velocity": 0.85 },
         { "x": 3.00, "y": 0.04, "yaw": 0.045, "target_velocity": 0.85 }
       ]
-    }
-  }, null, 2),
-
-  stop_sign: JSON.stringify({
-    "timestamp_us": 1726189200200000,
-    "frame_seq": 1100,
-    "ego_state": { "x": 5.1, "y": 0.3, "yaw": 0.0, "velocity": 0.35, "steering_angle": 0.01 },
-    "current_lane": {
-      "lane_id": 0, "lane_width": 0.50, "can_change_left": false, "can_change_right": false,
-      "left_boundary":  { "c0": -0.25, "c1": 0.0, "c2": 0.0 },
-      "right_boundary": { "c0":  0.25, "c1": 0.0, "c2": 0.0 },
-      "centerline":     { "c0":  0.00, "c1": 0.0, "c2": 0.0 }
     },
-    "left_neighbor_lane": null,
-    "right_neighbor_lane": null,
-    "obstacles": [
-      {
-        "id": 42, "label": "vehicle", "confidence": 0.89,
-        "bounding_box": { "x": 310.0, "y": 210.0, "width": 95.0, "height": 85.0 },
-        "position": { "x": 2.20, "y": -0.01, "z": 0.07 },
-        "velocity": { "x": 0.0, "y": 0.0, "z": 0.0 },
-        "length": 0.30, "width": 0.17, "height": 0.13
-      }
-    ],
-    "traffic_signs": [
-      {
-        "type": "STOP_SIGN", "confidence": 0.97,
-        "position": { "x": 2.50, "y": 0.38, "z": 0.24 }
-      }
-    ],
-    "trajectory": {
-      "timestamp_us": 1726189200200050,
-      "is_emergency_stop": true,
-      "points": [
-        { "x": 0.00, "y": 0.00, "yaw": 0.00, "target_velocity": 0.25 },
-        { "x": 0.50, "y": 0.00, "yaw": 0.00, "target_velocity": 0.10 },
-        { "x": 1.00, "y": 0.00, "yaw": 0.00, "target_velocity": 0.00 }
-      ]
-    }
+    "control_command": null
   }, null, 2),
 
   multi_object: JSON.stringify({
@@ -1834,13 +2310,13 @@ const SAMPLES = {
       "centerline":     { "c0":  0.00, "c1": -0.008, "c2": 0.001 }
     },
     "left_neighbor_lane": {
-      "lane_id": -1, "lane_width": 0.50, "can_change_left": false, "can_change_right": true,
+      "lane_id": 0, "lane_width": 0.50, "can_change_left": false, "can_change_right": true,
       "left_boundary":  { "c0": -0.75, "c1": -0.008, "c2": 0.001 },
       "right_boundary": { "c0": -0.25, "c1": -0.008, "c2": 0.001 },
       "centerline":     { "c0": -0.50, "c1": -0.008, "c2": 0.001 }
     },
     "right_neighbor_lane": {
-      "lane_id": 1, "lane_width": 0.50, "can_change_left": true, "can_change_right": false,
+      "lane_id": 0, "lane_width": 0.50, "can_change_left": true, "can_change_right": false,
       "left_boundary":  { "c0": 0.25, "c1": -0.008, "c2": 0.001 },
       "right_boundary": { "c0": 0.75, "c1": -0.008, "c2": 0.001 },
       "centerline":     { "c0": 0.50, "c1": -0.008, "c2": 0.001 }
@@ -1873,38 +2349,17 @@ const SAMPLES = {
         "position": { "x": 3.00, "y": 0.00, "z": 0.04 },
         "velocity": { "x": 0.00, "y": 0.00, "z": 0.0 },
         "length": 0.10, "width": 0.10, "height": 0.08
+      },
+      {
+        "id": 44, "label": "stop sign", "confidence": 0.91,
+        "bounding_box": { "x": 450.0, "y": 170.0, "width": 48.0, "height": 48.0 },
+        "position": { "x": 3.80, "y": 0.35, "z": 0.22 },
+        "velocity": { "x": 0.0, "y": 0.0, "z": 0.0 },
+        "length": 0.08, "width": 0.08, "height": 0.22
       }
     ],
-    "traffic_signs": [
-      {
-        "type": "STOP_SIGN", "confidence": 0.91,
-        "position": { "x": 3.80, "y": 0.35, "z": 0.22 }
-      }
-    ]
-  }, null, 2),
-
-  curve: JSON.stringify({
-    "timestamp_us": 1726189200800000,
-    "frame_seq": 1400,
-    "ego_state": { "x": 20.0, "y": 5.5, "yaw": 0.30, "velocity": 0.70, "steering_angle": 0.18 },
-    "current_lane": {
-      "lane_id": 0, "lane_width": 0.50, "can_change_left": false, "can_change_right": false,
-      "left_boundary":  { "c0": -0.25, "c1":  0.04, "c2": -0.025 },
-      "right_boundary": { "c0":  0.25, "c1":  0.04, "c2": -0.025 },
-      "centerline":     { "c0":  0.00, "c1":  0.04, "c2": -0.025 }
-    },
-    "left_neighbor_lane": null,
-    "right_neighbor_lane": null,
-    "obstacles": [
-      {
-        "id": 55, "label": "vehicle", "confidence": 0.83,
-        "bounding_box": { "x": 340.0, "y": 210.0, "width": 105.0, "height": 90.0 },
-        "position": { "x": 1.50, "y": 0.08, "z": 0.07 },
-        "velocity": { "x": 0.65, "y": 0.02, "z": 0.0 },
-        "length": 0.30, "width": 0.17, "height": 0.13
-      }
-    ],
-    "traffic_signs": []
+    "trajectory": null,
+    "control_command": null
   }, null, 2),
 };
 
@@ -1940,6 +2395,7 @@ function parseAndRenderManualJson() {
   }
 
   try {
+    isManualInspection = true;
     buildSceneFromWorldModel(wm);
     setJsonStatus('Rendered scene OK', 'ok');
   } catch (e) {
@@ -2080,6 +2536,33 @@ function setupEventListeners() {
     urlInput.value = savedUrl;
   }
 
+  // Load persisted BEV lookahead_distance from localStorage (default 0.3m, 0.0 fallback)
+  const lookaheadInput = document.getElementById('lookahead-input');
+  if (lookaheadInput) {
+    const savedLookahead = localStorage.getItem('adas_lookahead_m');
+    if (savedLookahead !== null) {
+      lookaheadInput.value = savedLookahead;
+      const parsed = Number(savedLookahead);
+      bevLookaheadDistance = savedLookahead.trim() !== '' && Number.isFinite(parsed) && parsed >= 0 ? parsed : 0.0;
+    } else {
+      lookaheadInput.value = String(DEFAULT_LOOKAHEAD_DISTANCE);
+      bevLookaheadDistance = DEFAULT_LOOKAHEAD_DISTANCE;
+    }
+
+    const onLookaheadChange = () => {
+      const raw = lookaheadInput.value.trim();
+      const parsed = Number(raw);
+      bevLookaheadDistance = raw !== '' && Number.isFinite(parsed) && parsed >= 0 ? parsed : 0.0;
+      localStorage.setItem('adas_lookahead_m', raw);
+      if (latestWorldModel) {
+        buildSceneFromWorldModel(latestWorldModel);
+      }
+    };
+
+    lookaheadInput.addEventListener('input', onLookaheadChange);
+    lookaheadInput.addEventListener('change', onLookaheadChange);
+  }
+
   // Connect / Disconnect button
   if (toggleBtn) {
     toggleBtn.addEventListener('click', () => {
@@ -2142,6 +2625,8 @@ function setupEventListeners() {
       tabManualBtn.classList.remove('active');
       contentLive.classList.remove('hidden');
       contentManual.classList.add('hidden');
+      isManualInspection = false;
+      if (latestWorldModel) buildSceneFromWorldModel(latestWorldModel);
     });
 
     tabManualBtn.addEventListener('click', () => {
@@ -2241,6 +2726,7 @@ function setupEventListeners() {
         let wm;
         try {
           wm = JSON.parse(json);
+          isManualInspection = true;
           buildSceneFromWorldModel(wm);
           setJsonStatus(`Preset '${key}' rendered`, 'ok');
         } catch (e) {
@@ -2286,8 +2772,10 @@ function initStreamClient() {
 
   streamClient = new ADASStreamClient(initialUrl, {
     onData: (worldModel, stats) => {
-      // Build / update 3D scene smoothly
-      buildSceneFromWorldModel(worldModel);
+      // Build / update 3D scene smoothly if not inspecting a manual JSON sample
+      if (!isManualInspection) {
+        buildSceneFromWorldModel(worldModel);
+      }
 
       // Packet / Frame Rate in Hz
       if (rateDisplay && stats.fps != null) {

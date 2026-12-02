@@ -1,30 +1,30 @@
 {
-  "timestamp_us": 1726189200200000,
-  "frame_seq": 1100,
+  "timestamp_us": 1729725893200000,
+  "frame_seq": 1620,
   "ego_state": {
     "x": 5.1,
-    "y": 0.3,
+    "y": 0.0,
     "yaw": 0.0,
-    "velocity": 0.35,
-    "steering_angle": 0.01
+    "velocity": 0.20,
+    "steering_angle": 0.0
   },
   "current_lane": {
-    "lane_id": 0,
-    "lane_width": 0.50,
+    "lane_id": 1,
+    "lane_width": 0.27,
     "can_change_left": false,
     "can_change_right": false,
+    "centerline": {
+      "c0": 320.0,
+      "c1": 0.0,
+      "c2": 0.0
+    },
     "left_boundary": {
-      "c0": -0.25,
+      "c0": 159.3,
       "c1": 0.0,
       "c2": 0.0
     },
     "right_boundary": {
-      "c0": 0.25,
-      "c1": 0.0,
-      "c2": 0.0
-    },
-    "centerline": {
-      "c0": 0.00,
+      "c0": 480.7,
       "c1": 0.0,
       "c2": 0.0
     }
@@ -33,18 +33,42 @@
   "right_neighbor_lane": null,
   "obstacles": [
     {
+      "id": 7,
+      "label": "stop sign",
+      "confidence": 0.96,
+      "bounding_box": {
+        "x": 430.0,
+        "y": 155.0,
+        "width": 56.0,
+        "height": 56.0
+      },
+      "position": {
+        "x": 1.35,
+        "y": 0.22,
+        "z": 0.18
+      },
+      "velocity": {
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "length": 0.08,
+      "width": 0.08,
+      "height": 0.22
+    },
+    {
       "id": 42,
       "label": "vehicle",
       "confidence": 0.89,
       "bounding_box": {
-        "x": 310.0,
+        "x": 280.0,
         "y": 210.0,
         "width": 95.0,
         "height": 85.0
       },
       "position": {
-        "x": 2.20,
-        "y": -0.01,
+        "x": 2.10,
+        "y": 0.00,
         "z": 0.07
       },
       "velocity": {
@@ -57,15 +81,35 @@
       "height": 0.13
     }
   ],
-  "traffic_signs": [
-    {
-      "type": "STOP_SIGN",
-      "confidence": 0.97,
-      "position": {
-        "x": 2.50,
-        "y": 0.38,
-        "z": 0.24
+  "trajectory": {
+    "timestamp_us": 1729725893200050,
+    "is_emergency_stop": true,
+    "points": [
+      {
+        "x": 0.00,
+        "y": 0.00,
+        "yaw": 0.00,
+        "target_velocity": 5.0
+      },
+      {
+        "x": 0.35,
+        "y": 0.00,
+        "yaw": 0.00,
+        "target_velocity": 0.0
+      },
+      {
+        "x": 0.70,
+        "y": 0.00,
+        "yaw": 0.00,
+        "target_velocity": 0.0
       }
-    }
-  ]
+    ]
+  },
+  "control_command": {
+    "timestamp_us": 1729725893200060,
+    "target_steering_angle": 0.0,
+    "target_velocity": 0.0,
+    "target_acceleration": -2.5,
+    "emergency_brake": true
+  }
 }

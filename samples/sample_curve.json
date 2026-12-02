@@ -1,33 +1,15 @@
 {
-  "timestamp_us": 1726189200800000,
+  "timestamp_us": 1729725891800000,
   "frame_seq": 1400,
-  "ego_state": {
-    "x": 20.0,
-    "y": 5.5,
-    "yaw": 0.30,
-    "velocity": 0.70,
-    "steering_angle": 0.18
-  },
+  "ego_state": { "x": 2.0, "y": 0.5, "yaw": 0.12, "velocity": 0.55, "steering_angle": 0.14 },
   "current_lane": {
-    "lane_id": 0,
-    "lane_width": 0.50,
+    "lane_id": 1,
+    "lane_width": 0.27,
     "can_change_left": false,
     "can_change_right": false,
-    "left_boundary": {
-      "c0": -0.25,
-      "c1": 0.04,
-      "c2": -0.025
-    },
-    "right_boundary": {
-      "c0": 0.25,
-      "c1": 0.04,
-      "c2": -0.025
-    },
-    "centerline": {
-      "c0": 0.00,
-      "c1": 0.04,
-      "c2": -0.025
-    }
+    "centerline":     { "c0": 440.0, "c1": -0.05, "c2": -0.0004167 },
+    "left_boundary":  { "c0": 279.3, "c1": -0.05, "c2": -0.0004167 },
+    "right_boundary": { "c0": 600.7, "c1": -0.05, "c2": -0.0004167 }
   },
   "left_neighbor_lane": null,
   "right_neighbor_lane": null,
@@ -36,26 +18,29 @@
       "id": 55,
       "label": "vehicle",
       "confidence": 0.83,
-      "bounding_box": {
-        "x": 340.0,
-        "y": 210.0,
-        "width": 105.0,
-        "height": 90.0
-      },
-      "position": {
-        "x": 1.50,
-        "y": 0.08,
-        "z": 0.07
-      },
-      "velocity": {
-        "x": 0.65,
-        "y": 0.02,
-        "z": 0.0
-      },
+      "bounding_box": { "x": 360.0, "y": 210.0, "width": 95.0, "height": 85.0 },
+      "position": { "x": 1.35, "y": 0.28, "z": 0.06 },
+      "velocity": { "x": 0.50, "y": 0.12, "z": 0.0 },
       "length": 0.30,
       "width": 0.17,
       "height": 0.13
     }
   ],
-  "traffic_signs": []
+  "trajectory": {
+    "timestamp_us": 1729725891800010,
+    "is_emergency_stop": false,
+    "points": [
+      { "x": 0.00, "y": 0.00, "yaw": 0.05, "target_velocity": 16.0 },
+      { "x": 0.30, "y": 0.01, "yaw": 0.16, "target_velocity": 16.0 },
+      { "x": 0.50, "y": 0.06, "yaw": 0.24, "target_velocity": 16.0 },
+      { "x": 0.70, "y": 0.10, "yaw": 0.30, "target_velocity": 15.0 }
+    ]
+  },
+  "control_command": {
+    "timestamp_us": 1729725891800020,
+    "target_steering_angle": 0.14,
+    "target_velocity": 16.0,
+    "target_acceleration": -0.2,
+    "emergency_brake": false
+  }
 }

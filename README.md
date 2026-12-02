@@ -14,13 +14,13 @@ Streams live telemetry, lane models, and tracked 3D/2D obstacles over **WebSocke
 | **Stream Controls** | One-click Connect/Disconnect, Pause/Resume stream rendering (freeze-frame inspection), Snapshot to JSON editor |
 | **3D World View** | Three.js WebGL renderer with dynamic lighting, tone mapping, fog, and shadow mapping |
 | **Ego Vehicle** | Stylized car model with dynamic steering angle animation responding to live telemetry |
-| **Lane Geometry** | Samples 2nd-degree polynomials $y(x) = c_0 + c_1 x + c_2 x^2$ from $x=0.2\text{m}$ to $5.0\text{m}$ with blue corridor fill |
-| **3D Tracked Obstacles** | Color-coded 3D wireframe boxes with corner brackets, velocity vectors, and confidence tags |
-| **Planned Trajectory Corridor** | 3D ribbon path, centerline guide, heading orientation arrows, waypoint beads, destination beacon, target velocity floating tag, and emergency stop styling |
-| **2D Camera Viewfinder (PiP)** | Picture-in-picture 640×480 forward camera HUD rendering 2D bounding boxes and projected trajectory corridor |
-| **Traffic Signs** | Octagonal 3D stop-sign geometry with ground posts and distance tracking |
+| **BEV & Metric Lane Geometry** | Detects 640×480 BEV pixel polynomials (`lane_id > 0` or `\|c0\| > 10`) and converts `y_bev ∈ [0, 480]` to metric `(x_fwd, y_right)` using `0.00084 m/px` and configurable lookahead (`0.3m` default), with blind-zone indicator and metric fallback |
+| **3D Tracked Obstacles & Stop Signs** | Color-coded 3D wireframe boxes with corner brackets and velocity vectors; renders `"stop sign"` detections directly from `obstacles` as octagonal 3D stop signs |
+| **Planned Trajectory Corridor** | 3D ribbon path, centerline guide, heading orientation arrows (`yaw` from `+x` toward `+y`), waypoint beads, destination beacon, raw velocity/effort tag, and emergency stop styling |
+| **Control Command Vector** | Subtle 3D red arrow indicating active steering angle command and target velocity/effort, with ground anchor halo, directional label, and 2D viewfinder projection |
+| **2D Camera Viewfinder (PiP)** | Picture-in-picture 640×480 forward camera HUD rendering 2D bounding boxes, projected trajectory corridor, and control command vector |
 | **Camera Presets** | Follow (Tesla-style 3rd person), Bird's-Eye-View (BEV top-down), and Side profile |
-| **Dual Mode Interface** | **Live Stream** tab (telemetry gauges, trajectory metrics, connection health, formulas) & **Manual JSON** tab (editor & offline samples) |
+| **Dual Mode Interface** | **Live Stream** tab (telemetry gauges, BEV lookahead calibration, trajectory metrics, live raw JSON viewer) & **Manual JSON** tab (editor & offline samples) |
 
 ---
 
@@ -66,13 +66,20 @@ toThree(jx, jy, jz) = new THREE.Vector3(jy, jz, -jx)
 
 ## Lane Polynomial Calculation
 
-Lane boundaries are represented as 2nd-degree polynomials:
-$$y(x) = c_0 + c_1 \cdot x + c_2 \cdot x^2$$
+Each `PolynomialLaneBoundary` `{ c0, c1, c2 }` is evaluated as:
+$$\text{eval}(t) = c_0 + c_1 \cdot t + c_2 \cdot t^2$$
 
-Where:
-- $x$ is the longitudinal distance forward along the path in meters ($x \ge 0$).
-- $y$ is the lateral position in meters (+ right, - left).
-- Sampled at discrete steps from $x = 0.2\text{m}$ to $x = 5.0\text{m}$ in $0.1\text{m}$ increments.
+### Coordinate Space Detection
+- **No Valid Lane**: If `lane_id === 0` and all `(c0, c1, c2)` coefficients across boundaries are `0`, lane rendering is skipped.
+- **BEV 640×480 Pixel Space (`lane_id > 0 || Math.abs(c0) > 10.0`)**:
+  - Input $t = y_{\text{bev}} \in [0, 480]$ (`480` = bottom edge nearest vehicle, `0` = top edge farther ahead), sampled strictly inside `[0, 480]` (never extrapolated past `y_bev > 480`).
+  - Converted to metric vehicle coordinates (`+x` forward, `+y` right) via:
+    - `x_bev = c0 + c1 * y_bev + c2 * y_bev^2`
+    - `x_fwd = lookahead_distance + (480.0 - y_bev) * 0.00084`
+    - `y_right = (x_bev - 320.0) * 0.00084`
+  - Configurable `lookahead_distance` defaults to `0.3` m (`0.0` fallback) with a visual `[0, lookahead_distance]` blind-zone indicator.
+- **Metric Fallback (`lane_id === 0 && Math.abs(c0) <= 10.0`)**:
+  - Treated as metric `y(x) = c0 + c1*x + c2*x^2`, sampled over $x \in [0.2\text{m}, 5.0\text{m}]$.
 
 ---
 
@@ -82,73 +89,65 @@ Incoming WebSocket messages must be JSON strings matching:
 
 ```json
 {
-  "timestamp_us": 1729135000123456,
-  "frame_seq": 1042,
+  "timestamp_us": 1729725890123456,
+  "frame_seq": 142,
   "ego_state": {
     "x": 0.0,
     "y": 0.0,
     "yaw": 0.0,
-    "velocity": 0.0,
-    "steering_angle": 0.0
+    "velocity": 0.45,
+    "steering_angle": 0.02
   },
   "current_lane": {
     "lane_id": 1,
-    "lane_width": 0.50,
+    "lane_width": 0.27,
     "can_change_left": true,
     "can_change_right": true,
-    "left_boundary": { "c0": -0.25, "c1": 0.01, "c2": -0.002 },
-    "right_boundary": { "c0": 0.25, "c1": -0.01, "c2": 0.002 },
-    "centerline": { "c0": 0.0, "c1": 0.0, "c2": 0.0 }
+    "centerline":     { "c0": 344.0, "c1": 0.0, "c2": 0.0 },
+    "left_boundary":  { "c0": 183.3, "c1": 0.0, "c2": 0.0 },
+    "right_boundary": { "c0": 504.7, "c1": 0.0, "c2": 0.0 }
   },
   "left_neighbor_lane": null,
   "right_neighbor_lane": null,
   "obstacles": [
     {
-      "id": 0,
-      "label": "bottle",
-      "confidence": 0.85,
-      "bounding_box": {
-        "x": 240.0,
-        "y": 180.0,
-        "width": 80.0,
-        "height": 160.0
-      },
-      "position": {
-        "x": 1.45,
-        "y": -0.12,
-        "z": 0.05
-      },
-      "velocity": {
-        "x": 0.0,
-        "y": 0.0,
-        "z": 0.0
-      },
-      "length": 0.10,
-      "width": 0.10,
-      "height": 0.26
-    }
-  ],
-  "traffic_signs": [
+      "id": 1,
+      "label": "vehicle",
+      "confidence": 0.88,
+      "bounding_box": { "x": 310.0, "y": 215.0, "width": 80.0, "height": 70.0 },
+      "position": { "x": 1.45, "y": 0.02, "z": 0.05 },
+      "velocity": { "x": 0.0, "y": 0.0, "z": 0.0 },
+      "length": 0.30,
+      "width": 0.17,
+      "height": 0.13
+    },
     {
-      "type": "STOP_SIGN",
-      "position": {
-        "x": 3.5,
-        "y": 0.8,
-        "z": 0.5
-      },
-      "confidence": 0.92
+      "id": 7,
+      "label": "stop sign",
+      "confidence": 0.96,
+      "bounding_box": { "x": 430.0, "y": 155.0, "width": 56.0, "height": 56.0 },
+      "position": { "x": 1.35, "y": 0.22, "z": 0.18 },
+      "velocity": { "x": 0.0, "y": 0.0, "z": 0.0 },
+      "length": 0.08,
+      "width": 0.08,
+      "height": 0.22
     }
   ],
   "trajectory": {
-    "timestamp_us": 123456795,
+    "timestamp_us": 1729725890120000,
     "is_emergency_stop": false,
     "points": [
-      { "x": 0.00, "y": 0.00, "yaw": 0.00, "target_velocity": 1.00 },
-      { "x": 0.50, "y": 0.01, "yaw": 0.02, "target_velocity": 1.00 },
-      { "x": 1.00, "y": 0.03, "yaw": 0.04, "target_velocity": 1.00 },
-      { "x": 1.50, "y": 0.06, "yaw": 0.05, "target_velocity": 1.00 },
-      { "x": 2.00, "y": 0.10, "yaw": 0.07, "target_velocity": 1.00 }
+      { "x": 0.00, "y": 0.00, "yaw": 0.02, "target_velocity": 18.0 },
+      { "x": 0.30, "y": 0.01, "yaw": 0.03, "target_velocity": 18.0 },
+      { "x": 0.65, "y": 0.02, "yaw": 0.02, "target_velocity": 18.0 }
     ]
+  },
+  "control_command": {
+    "timestamp_us": 1729725890123456,
+    "target_steering_angle": 0.0523598,
+    "target_velocity": 18.0,
+    "target_acceleration": 0.0,
+    "emergency_brake": false
   }
 }
 ```
@@ -222,4 +221,29 @@ This project's visualization web application (`index.html`, `style.css`, `app.js
   - **Planned Trajectory Telemetry Card**: Real-time left dashboard card displaying Target Velocity (m/s & km/h), Lookahead Distance (m), End Yaw (rad & deg), and Mode/E-Stop status.
   - **Waypoint Inspector Panel**: Right-side collapsible card showing ordered discrete waypoints with coordinate coordinates $(x, y)$, heading yaw, and target speed.
   - **Sample Datasets & HUD Badges**: Updated sample payloads and top-right HUD with live waypoint counters.
+
+#### Phase 4 — Real-time Vehicle Control Command Rendering
+- **Date:** October 2026
+- **Model:** Gemini 3.8 Flash (High) / Antigravity Agent
+- **Prompt Submitted:**
+  > *"I have now added a control command to the WorldModel JSON which we are rendering. See the updated full JSON sample below: ... Add this in to the visualization - have a subtle red arrow indicating the current command. Update the README AI citation accordingly."*
+- **Deliverables Implemented:**
+  - **3D Subtle Red Control Command Arrow**: High-fidelity compound 3D mesh (cylinder shaft + cone tip) anchored at the ego vehicle front bumper hovering slightly above the ground plane, pointing along `target_steering_angle` with length scaled to `target_velocity`.
+  - **Ground Anchor Ring & Floating Tag**: Ground contact halo ring and floating billboard sprite displaying `CMD: +X.X°` (or `E-BRAKE`).
+  - **2D Camera Viewfinder Indicator**: Directional red command arrow and steering angle label rendered at the bottom-center of the 640×480 forward camera viewfinder.
+  - **Left Stream Dashboard Card**: Live **Control Command** card featuring Target Steering Angle (rad and deg), Target Velocity (m/s and km/h), Target Acceleration (m/s² and g), and Brake/E-Stop state.
+  - **Top-Right HUD & Inspector Badge**: Added `Cmd: δ +X.X°` live badge to the top HUD and active command details in the right inspector panel.
+  - **Sample Presets Updated**: Updated offline reference samples and mock WebSocket publisher with control commands.
+
+#### Phase 5 — C++ `adas_stack` Schema Alignment, BEV Pixel Lane Projection & Live Raw JSON
+- **Date:** December 2026
+- **Model:** Gemini 4 (High) / Antigravity Agent
+- **Prompt Submitted:**
+  > *"Update the ADAS visualization app to match the current WebSocket JSON schema and Bird's-Eye-View (BEV) lane model coordinate conventions emitted by the C++ `adas_stack` backend... Update lane polynomial evaluation to detect BEV pixel space (`lane_id > 0 || Math.abs(c0) > 10.0`), sample `y_bev` within `[0, 480]`, and convert `(x_bev, y_bev)` to metric `(x_fwd, y_right)` using `METERS_PER_BEV_PIXEL = 0.00084`, `BEV_CENTER_X = 320.0`, `BEV_FRAME_BOTTOM_Y = 480.0`, and configurable `lookahead_distance` (default `0.3`). Remove any legacy `traffic_signs` references and render stop signs from `obstacles` (`label === "stop sign"`). Also, remove the control command box on the left panel, and replace it with a box that contains the raw JSON, updated live. Finally, update the AI citation section."*
+- **Deliverables Implemented:**
+  - **BEV 640×480 Lane Projection**: Implemented coordinate-space detection (`lane_id > 0 || Math.abs(c0) > 10.0`), zero-lane skipping (`lane_id === 0` with all-zero coefficients), strict `y_bev ∈ [0, 480]` sampling (no extrapolation past `y_bev > 480`), pixel-to-metric conversion (`0.00084 m/px`), configurable `lookahead_distance` (`0.3m` default, `0.0` fallback, persisted in `localStorage`), and `[0, lookahead_distance]` blind-zone rendering.
+  - **Unified Obstacles & Stop Sign Rendering**: Removed all legacy `traffic_signs` fields/panels and added octagonal 3D STOP sign rendering directly for `obstacles` entries with `label === "stop sign"`.
+  - **Live Raw JSON Dashboard Card**: Replaced the left-panel Control Command card with a live-updating, scrollable Raw `WorldModel` JSON viewer showing frame sequence and payload byte size.
+  - **Raw Velocity / Effort Display**: Updated trajectory and control displays to show raw `target_velocity` values without assuming m/s bounds or converting to km/h.
+  - **Updated Test Payloads**: Updated sample datasets to cover BEV straight, BEV curve, single-line synthesized BEV, stop sign inside `obstacles`, and metric fallback lanes.
 

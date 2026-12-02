@@ -168,7 +168,7 @@
           <div class="stream-card">
             <div class="stream-card-header">
               <span class="stream-card-title">Active Lane Polynomials</span>
-              <span class="stream-badge-accent">y = c₀ + c₁x + c₂x²</span>
+              <span class="stream-badge-accent" id="poly-mode-badge">BEV 640×480</span>
             </div>
             <div class="poly-container" id="dash-poly-container">
               <div class="poly-row">
@@ -184,8 +184,24 @@
                 <span class="poly-eq" id="poly-right-eq">—</span>
               </div>
               <div class="poly-meta">
-                <span>Sample range: <strong id="poly-range">x: 0.2m → 5.0m (Δ0.1m)</strong></span>
+                <span>Range: <strong id="poly-range">y_bev: 480 → 0 px</strong></span>
                 <span>Width: <strong id="poly-lane-width">—</strong></span>
+              </div>
+              <div class="poly-config-row">
+                <label for="lookahead-input" class="poly-config-label">BEV Lookahead</label>
+                <div class="poly-config-input-wrap">
+                  <input
+                    type="number"
+                    id="lookahead-input"
+                    class="lookahead-input"
+                    value="0.3"
+                    min="0"
+                    max="5"
+                    step="0.05"
+                    title="Blind zone distance in meters between vehicle origin and BEV bottom (y_bev = 480)"
+                  />
+                  <span class="poly-config-unit">m</span>
+                </div>
               </div>
             </div>
           </div>
@@ -198,12 +214,12 @@
             </div>
             <div class="telemetry-grid">
               <div class="telemetry-stat">
-                <span class="stat-label">Target Speed</span>
+                <span class="stat-label">Target Vel / %</span>
                 <div class="stat-main">
                   <span class="stat-value font-mono" id="traj-target-vel">0.00</span>
-                  <span class="stat-unit">m/s</span>
+                  <span class="stat-unit" id="traj-target-vel-unit">cmd</span>
                 </div>
-                <span class="stat-sub" id="traj-target-vel-kmh">0.0 km/h</span>
+                <span class="stat-sub" id="traj-target-vel-sub">Raw Target</span>
               </div>
               <div class="telemetry-stat">
                 <span class="stat-label">Lookahead</span>
@@ -229,6 +245,15 @@
                 <span class="stat-sub" id="traj-mode-sub">Path Active</span>
               </div>
             </div>
+          </div>
+
+          <!-- Live Raw WorldModel JSON Card -->
+          <div class="stream-card" id="dash-raw-json-card">
+            <div class="stream-card-header">
+              <span class="stream-card-title">Live Raw JSON</span>
+              <span class="stream-badge-accent" id="raw-json-meta">Standby</span>
+            </div>
+            <pre class="live-raw-json font-mono" id="live-raw-json">Waiting for WorldModel data…</pre>
           </div>
 
           <!-- Quick Action Buttons -->
@@ -280,11 +305,12 @@
         <div class="sample-section">
           <div class="sample-label">Load Preset Sample</div>
           <div class="sample-buttons">
-            <button class="btn-sample highlight" data-sample="adas_backend" title="Official ADAS Backend JSON with bottle & stop sign">ADAS Backend</button>
-            <button class="btn-sample" data-sample="highway">Highway</button>
-            <button class="btn-sample" data-sample="stop_sign">Stop Sign</button>
-            <button class="btn-sample" data-sample="multi_object">Multi-Object</button>
-            <button class="btn-sample" data-sample="curve">Curved Lane</button>
+            <button class="btn-sample highlight" data-sample="adas_backend" title="Straight BEV lane perception WorldModel">BEV Straight</button>
+            <button class="btn-sample" data-sample="curve" title="Curved BEV lane with yaw-aligned trajectory">BEV Curve</button>
+            <button class="btn-sample" data-sample="single_line" title="Single-line detection with synthesized opposite boundary">Single-Line BEV</button>
+            <button class="btn-sample" data-sample="stop_sign" title="Stop sign inside obstacles with emergency stop">Stop Sign</button>
+            <button class="btn-sample" data-sample="multi_object" title="Metric multi-lane test payload">Multi-Object (Metric)</button>
+            <button class="btn-sample" data-sample="highway" title="Metric highway test payload">Highway (Metric)</button>
           </div>
         </div>
       </div>
@@ -325,16 +351,16 @@
             <span class="hud-value" id="hud-objects">—</span>
           </div>
           <div class="hud-row">
-            <span class="hud-label">Signs</span>
-            <span class="hud-value" id="hud-signs">—</span>
-          </div>
-          <div class="hud-row">
             <span class="hud-label">Lanes</span>
             <span class="hud-value" id="hud-lanes">—</span>
           </div>
           <div class="hud-row">
             <span class="hud-label">Traj</span>
             <span class="hud-value" id="hud-traj">—</span>
+          </div>
+          <div class="hud-row">
+            <span class="hud-label">Cmd</span>
+            <span class="hud-value" id="hud-cmd" style="color:#EF4444;">—</span>
           </div>
         </div>
 
@@ -410,7 +436,7 @@
       </div>
     </section>
 
-    <!-- ── Right Panel: Tracked Objects, Signs, & Lanes ── -->
+    <!-- ── Right Panel: Tracked Objects, Lanes, Trajectory & Command ── -->
     <aside class="panel panel-right">
       <div class="panel-header">
         <span class="panel-title">Tracked Obstacles</span>
@@ -418,14 +444,6 @@
       </div>
       <div class="object-list" id="object-list">
         <div class="empty-state">No obstacles detected.</div>
-      </div>
-
-      <div class="panel-header" style="margin-top: 12px;">
-        <span class="panel-title">Traffic Signs</span>
-        <span class="panel-badge-count" id="count-signs">0</span>
-      </div>
-      <div class="object-list" id="sign-list">
-        <div class="empty-state">No signs detected.</div>
       </div>
 
       <div class="panel-header" style="margin-top: 12px;">
@@ -441,6 +459,14 @@
       </div>
       <div class="object-list" id="trajectory-list">
         <div class="empty-state">No trajectory planned.</div>
+      </div>
+
+      <div class="panel-header" style="margin-top: 12px;">
+        <span class="panel-title">Control Command</span>
+        <span class="panel-badge-count" id="count-cmd-badge" style="color:#EF4444; border-color:rgba(239,68,68,0.4); background:rgba(239,68,68,0.1);">CMD</span>
+      </div>
+      <div class="object-list" id="command-list">
+        <div class="empty-state">No command active.</div>
       </div>
     </aside>
 

@@ -642,6 +642,69 @@ body {
   margin-top: 2px;
 }
 
+.poly-config-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-top: 1px solid rgba(26, 58, 96, 0.45);
+  padding-top: 6px;
+  margin-top: 2px;
+}
+
+.poly-config-label {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.poly-config-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.lookahead-input {
+  width: 64px;
+  background: rgba(15, 40, 69, 0.7);
+  border: 1px solid var(--border-light);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 6px;
+  text-align: right;
+  outline: none;
+}
+
+.lookahead-input:focus {
+  border-color: var(--blue-400);
+}
+
+.poly-config-unit {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+/* Live Raw JSON Card */
+.live-raw-json {
+  margin: 0;
+  padding: 8px 10px;
+  background: rgba(4, 13, 26, 0.72);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: #93C5FD;
+  font-size: 10px;
+  line-height: 1.45;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre;
+  tab-size: 2;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
 /* Stream Action Buttons */
 .stream-actions {
   display: flex;
@@ -1172,6 +1235,7 @@ body {
 .object-card.type-vehicle    { border-left-color: var(--blue-400); }
 .object-card.type-pedestrian { border-left-color: var(--accent-amber); }
 .object-card.type-bottle     { border-left-color: #F43F5E; }
+.object-card.type-stop-sign  { border-left-color: var(--accent-red); background: rgba(239, 68, 68, 0.06); }
 .object-card.type-obstacle   { border-left-color: var(--accent-red); }
 
 .object-card-header {
@@ -1196,6 +1260,7 @@ body {
 .label-dot.vehicle    { background: var(--blue-400); }
 .label-dot.pedestrian { background: var(--accent-amber); }
 .label-dot.bottle     { background: #F43F5E; }
+.label-dot.stop-sign  { background: var(--accent-red); box-shadow: 0 0 6px var(--accent-red); }
 .label-dot.obstacle   { background: var(--accent-red); }
 
 .label-text {
@@ -1442,6 +1507,70 @@ body {
 
 .traj-point-vel {
   color: var(--blue-400);
+}
+
+/* ── Control Command Info ── */
+#dash-cmd-card {
+  border-left: 3px solid #EF4444;
+}
+
+#dash-cmd-card.emergency {
+  border-left-color: #DC2626;
+  background: rgba(220, 38, 38, 0.1);
+}
+
+.cmd-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  border-left: 3px solid #EF4444;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cmd-card.emergency {
+  border-left-color: #DC2626;
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.cmd-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.cmd-card-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: #EF4444;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.cmd-badges {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.cmd-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  padding: 2px 7px;
+  border-radius: var(--radius-full);
+  font-weight: 500;
+  background: rgba(239, 68, 68, 0.12);
+  color: #F87171;
+  border: 1px solid rgba(239, 68, 68, 0.3);
+}
+
+.cmd-badge.emergency {
+  background: rgba(239, 68, 68, 0.25);
+  color: #FCA5A5;
+  border-color: rgba(239, 68, 68, 0.6);
+  animation: pulse-dot 1s infinite ease-in-out;
 }
 
 /* ── Scrollbars & Background Grid ── */
