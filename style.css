@@ -326,6 +326,59 @@ body {
   color: var(--accent-amber);
 }
 
+.btn-force-stop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  color: #FCA5A5;
+  padding: 4px 12px;
+  border-radius: var(--radius-full);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+.btn-force-stop:hover {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: var(--accent-red);
+  color: #FFFFFF;
+  box-shadow: 0 0 12px rgba(239, 68, 68, 0.45);
+}
+.btn-force-stop.active {
+  background: linear-gradient(135deg, #DC2626, #EF4444);
+  border-color: #FCA5A5;
+  color: #FFFFFF;
+  box-shadow: 0 0 16px rgba(239, 68, 68, 0.7);
+  animation: pulse-stop 1.1s infinite ease-in-out;
+}
+.btn-force-stop.offline-flash {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.65);
+  color: #FCD34D;
+}
+
+.force-stop-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-red);
+  box-shadow: 0 0 6px var(--accent-red);
+}
+.btn-force-stop.active .force-stop-dot {
+  background: #FFFFFF;
+  box-shadow: 0 0 8px #FFFFFF;
+}
+
+@keyframes pulse-stop {
+  0%, 100% { box-shadow: 0 0 10px rgba(239, 68, 68, 0.6); }
+  50% { box-shadow: 0 0 20px rgba(239, 68, 68, 0.95); }
+}
+
 /* Header Right: Telemetry Badges */
 .header-right {
   display: flex;

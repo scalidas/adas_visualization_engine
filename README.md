@@ -11,7 +11,7 @@ Streams live telemetry, lane models, and tracked 3D/2D obstacles over **WebSocke
 |---|---|
 | **Real-time WebSocket Client** | Connects to `ws://localhost:9002` (configurable host & port); auto-reconnect with exponential backoff |
 | **Stream Telemetry HUD** | Live packet rate (Hz / FPS), frame sequence `#`, frame delta $\Delta t$, and timestamp badge |
-| **Stream Controls** | One-click Connect/Disconnect, Pause/Resume stream rendering (freeze-frame inspection), Snapshot to JSON editor |
+| **Stream Controls** | One-click Connect/Disconnect, Pause/Resume stream rendering (freeze-frame inspection), **FORCE STOP** bidirectional WebSocket E-Stop toggle, Snapshot to JSON editor |
 | **3D World View** | Three.js WebGL renderer with dynamic lighting, tone mapping, fog, and shadow mapping |
 | **Ego Vehicle** | Stylized car model with dynamic steering angle animation responding to live telemetry |
 | **BEV & Metric Lane Geometry** | Detects 640×480 BEV pixel polynomials (`lane_id > 0` or `\|c0\| > 10`) and converts `y_bev ∈ [0, 480]` to metric `(x_fwd, y_right)` using `0.00084 m/px` and configurable lookahead (`0.3m` default), with blind-zone indicator and metric fallback |
@@ -35,6 +35,16 @@ Streams live telemetry, lane models, and tracked 3D/2D obstacles over **WebSocke
   - 🔵 **CONNECTING** — Establishing socket handshake
   - 🟡 **RECONNECTING** — Retrying with exponential backoff & countdown timer
   - 🔴 **DISCONNECTED** — Offline or manually disconnected
+- **Outbound Control Commands (Frontend → `adas_stack`)**:
+  - **FORCE STOP** button (`#btn-force-stop`) sends JSON over the active WebSocket:
+    ```json
+    {
+      "type": "force_stop",
+      "force_stop": true,
+      "timestamp_us": 1733110767123456
+    }
+    ```
+  - Clicking **E-STOP ACTIVE (RELEASE)** sends `"force_stop": false` to clear the remote stop latch.
 
 ---
 
@@ -246,4 +256,13 @@ This project's visualization web application (`index.html`, `style.css`, `app.js
   - **Live Raw JSON Dashboard Card**: Replaced the left-panel Control Command card with a live-updating, scrollable Raw `WorldModel` JSON viewer showing frame sequence and payload byte size.
   - **Raw Velocity / Effort Display**: Updated trajectory and control displays to show raw `target_velocity` values without assuming m/s bounds or converting to km/h.
   - **Updated Test Payloads**: Updated sample datasets to cover BEV straight, BEV curve, single-line synthesized BEV, stop sign inside `obstacles`, and metric fallback lanes.
+
+#### Phase 6 — Remote Force Stop (E-Stop) WebSocket Control
+- **Date:** December 2026
+- **Model:** Gemini 4 (High) / Antigravity Agent
+- **Prompt Submitted:**
+  > *"Add a button to force stop the vehicle. Write me a prompt I can run in adas_stack to actually receive the stop command."*
+- **Deliverables Implemented:**
+  - **Header Force Stop Control (`#btn-force-stop`)**: Latched emergency-stop button in the WebSocket control bar with active pulsing crimson state (`E-STOP ACTIVE (RELEASE)`) and offline warning flash (`NO WS CONNECTION`).
+  - **Bidirectional WebSocket Sender**: Added `ADASStreamClient.isConnected()` and `ADASStreamClient.sendJson(payload)` transmitting `{ "type": "force_stop", "force_stop": <bool>, "timestamp_us": <int> }` to `adas_stack`.
 

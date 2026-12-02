@@ -80,6 +80,8 @@ let latestWorldModel = null;
 let lastRenderTime = 0;
 let isManualInspection = false;
 let bevLookaheadDistance = DEFAULT_LOOKAHEAD_DISTANCE;
+let isForceStopActive = false;
+let forceStopFlashTimer = null;
 
 function getLookaheadDistance() {
   const input = document.getElementById('lookahead-input');
@@ -274,6 +276,23 @@ class ADASStreamClient {
 
   setPaused(paused) {
     this.isPaused = paused;
+  }
+
+  isConnected() {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
+  sendJson(payload) {
+    if (!this.isConnected()) {
+      return false;
+    }
+    try {
+      this.ws.send(JSON.stringify(payload));
+      return true;
+    } catch (err) {
+      console.error('[ADAS] Error sending WebSocket command:', err);
+      return false;
+    }
   }
 
   _notifyStatus(status, details = {}) {
@@ -2471,6 +2490,7 @@ function updateConnectionStatusUI(status, details = {}) {
       break;
 
     case 'reconnecting':
+      setForceStopUIState(false);
       if (badge) badge.classList.add('status-reconnecting');
       const delay = details.delaySeconds ?? 2;
       const count = details.retryCount ?? 1;
@@ -2498,6 +2518,7 @@ function updateConnectionStatusUI(status, details = {}) {
 
     case 'disconnected':
     default:
+      setForceStopUIState(false);
       if (badge) badge.classList.add('status-disconnected');
       if (text) text.textContent = 'DISCONNECTED';
       if (toggleBtn) {
@@ -2518,6 +2539,45 @@ function updateConnectionStatusUI(status, details = {}) {
       }
       break;
   }
+}
+
+function setForceStopUIState(active) {
+  isForceStopActive = Boolean(active);
+  const btn = document.getElementById('btn-force-stop');
+  const label = document.getElementById('force-stop-label');
+  if (!btn || !label) return;
+
+  clearTimeout(forceStopFlashTimer);
+  btn.classList.remove('offline-flash');
+  btn.classList.toggle('active', isForceStopActive);
+  label.textContent = isForceStopActive ? 'E-STOP ACTIVE (RELEASE)' : 'FORCE STOP';
+}
+
+function sendForceStopCommand(active) {
+  const payload = {
+    type: 'force_stop',
+    force_stop: Boolean(active),
+    timestamp_us: Math.round(Date.now() * 1000),
+  };
+
+  if (!streamClient || !streamClient.sendJson(payload)) {
+    const btn = document.getElementById('btn-force-stop');
+    const label = document.getElementById('force-stop-label');
+    if (btn && label) {
+      clearTimeout(forceStopFlashTimer);
+      btn.classList.add('offline-flash');
+      label.textContent = 'NO WS CONNECTION';
+      forceStopFlashTimer = setTimeout(() => {
+        setForceStopUIState(isForceStopActive);
+      }, 1600);
+    }
+    console.warn('[ADAS] Cannot send force_stop command: WebSocket is not connected.');
+    return false;
+  }
+
+  console.log('[ADAS] Sent WebSocket command:', payload);
+  setForceStopUIState(active);
+  return true;
 }
 
 // ─────────────────────────────────────────────
@@ -2610,6 +2670,14 @@ function setupEventListeners() {
         const hudTxt = document.getElementById('hud-stream-txt');
         if (hudTxt) hudTxt.textContent = 'LIVE STREAM';
       }
+    });
+  }
+
+  // Force Stop (Emergency Brake) button
+  const forceStopBtn = document.getElementById('btn-force-stop');
+  if (forceStopBtn) {
+    forceStopBtn.addEventListener('click', () => {
+      sendForceStopCommand(!isForceStopActive);
     });
   }
 
